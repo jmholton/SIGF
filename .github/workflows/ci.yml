@@ -7,11 +7,27 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.11", "3.12"]
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
 
     steps:
       - name: Checkout repository
@@ -24,21 +40,81 @@ jobs:
 
       - name: Install dependencies and build tools
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install build pytest "numpy>=1.20" "gemmi>=0.6.0"
+          python -m pip install --upgrade pip "setuptools>=61.0" wheel build pytest "numpy>=1.20" "gemmi>=0.6.0"
 
       - name: Run regression and forensics test suite
         run: |
           pytest -v
 
       - name: Build sdist, install wheel from unpacked sdist, and verify CLI entry points
+        shell: python
         run: |
-          python -m build --sdist --outdir dist
-          mkdir -p /tmp/sigf_sdist_unpack
-          tar -xzf dist/sigf-*.tar.gz -C /tmp/sigf_sdist_unpack
-          python -m pip install --no-build-isolation --force-reinstall /tmp/sigf_sdist_unpack/sigf-*
-          cd /tmp
-          python -c "import gemmi, numpy as np; m = gemmi.Mtz(with_base=True); m.spacegroup = gemmi.find_spacegroup_by_name('P 21 21 21'); m.set_cell_for_all(gemmi.UnitCell(45.9, 40.7, 30.1, 90, 90, 90)); ds = m.add_dataset('d'); m.add_column('F0', 'F', dataset_id=ds.id); hk = np.array([[h,k,l] for h in range(0,8) for k in range(0,7) for l in range(1,6)], dtype=np.float32); f0 = np.full((len(hk),1), 120.0, dtype=np.float32); m.set_data(np.hstack([hk, f0])); m.write_to_file('/tmp/f0_ci.mtz')"
-          sim-reso-mtz /tmp/f0_ci.mtz 2.2 -o /tmp/sim_ci.mtz --quiet
-          deduce-mtz-params /tmp/sim_ci.mtz --json /tmp/deduced_ci.json --quiet
-          python -c "import json; json.loads(open('/tmp/deduced_ci.json').read(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))"
+          import inspect
+          import json
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          from pathlib import Path
+
+          import gemmi
+          import numpy as np
+
+          repo = Path.cwd()
+          with tempfile.TemporaryDirectory(prefix="sigf_ci_") as tmp:
+              tdir = Path(tmp)
+              dist_dir = tdir / "dist"
+              unpack_dir = tdir / "unpack"
+              work_dir = tdir / "work"
+              unpack_dir.mkdir()
+              work_dir.mkdir()
+
+              subprocess.run(
+                  [sys.executable, "-m", "build", "--sdist", "--no-isolation", "--outdir", str(dist_dir)],
+                  cwd=str(repo),
+                  check=True,
+              )
+              tarballs = list(dist_dir.glob("sigf-*.tar.gz"))
+              assert len(tarballs) == 1, f"Expected 1 sdist tarball, got {tarballs}"
+
+              with tarfile.open(tarballs[0], "r:gz") as tf:
+                  if "filter" in inspect.signature(tf.extractall).parameters:
+                      tf.extractall(path=unpack_dir, filter="data")
+                  else:
+                      tf.extractall(path=unpack_dir)
+
+              unpacked_src = next(p for p in unpack_dir.iterdir() if p.is_dir())
+              subprocess.run(
+                  [sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "--force-reinstall", str(unpacked_src)],
+                  cwd=str(work_dir),
+                  check=True,
+              )
+
+              sim_exe = shutil.which("sim-reso-mtz")
+              ded_exe = shutil.which("deduce-mtz-params")
+              assert sim_exe is not None, "sim-reso-mtz console script not found on PATH"
+              assert ded_exe is not None, "deduce-mtz-params console script not found on PATH"
+
+              f0_p = work_dir / "f0_ci.mtz"
+              sim_p = work_dir / "sim_ci.mtz"
+              json_p = work_dir / "deduced_ci.json"
+
+              m = gemmi.Mtz(with_base=True)
+              m.spacegroup = gemmi.find_spacegroup_by_name("P 21 21 21")
+              m.set_cell_for_all(gemmi.UnitCell(45.9, 40.7, 30.1, 90, 90, 90))
+              ds = m.add_dataset("d")
+              m.add_column("F0", "F", dataset_id=ds.id)
+              hk = np.array([[h, k, l] for h in range(0, 8) for k in range(0, 7) for l in range(1, 6)], dtype=np.float32)
+              f0 = np.full((len(hk), 1), 120.0, dtype=np.float32)
+              m.set_data(np.hstack([hk, f0]))
+              m.write_to_file(str(f0_p))
+
+              subprocess.run([sim_exe, str(f0_p), "2.2", "-o", str(sim_p), "--quiet"], cwd=str(work_dir), check=True)
+              subprocess.run([ded_exe, str(sim_p), "--json", str(json_p), "--quiet"], cwd=str(work_dir), check=True)
+
+              json.loads(
+                  json_p.read_text(encoding="utf-8"),
+                  parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-RFC-8259 token: {c}")),
+              )
+              print(f"Verified sdist -> wheel -> CLI entry points on {sys.platform} Python {sys.version.split()[0]}")

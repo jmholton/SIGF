@@ -11,6 +11,8 @@ additional bit-for-bit parity and experimental checks execute automatically.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import inspect
 import json
 import math
 import os
@@ -161,30 +163,41 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         manifest_txt = manifest_path.read_text(encoding="utf-8")
         self.assertIn("nanobragg2_calibration.json", manifest_txt)
 
+        if importlib.util.find_spec("setuptools") is None:
+            self.skipTest("setuptools is not installed in this Python environment")
+
         sdist_dir = self.tmpdir / "sdist_out"
         unpack_dir = self.tmpdir / "sdist_unpack"
         sdist_dir.mkdir(parents=True, exist_ok=True)
         unpack_dir.mkdir(parents=True, exist_ok=True)
 
+        if importlib.util.find_spec("build") is not None:
+            sdist_cmd = [sys.executable, "-m", "build", "--sdist", "--no-isolation", "--outdir", str(sdist_dir)]
+        else:
+            sdist_cmd = [sys.executable, "setup.py", "sdist", "--dist-dir", str(sdist_dir)]
+
         proc = subprocess.run(
-            [sys.executable, "setup.py", "sdist", "--dist-dir", str(sdist_dir)],
+            sdist_cmd,
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(proc.returncode, 0, msg=f"setup.py sdist failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertEqual(proc.returncode, 0, msg=f"sdist build failed:\n{proc.stderr}\n{proc.stdout}")
 
         tarballs = list(sdist_dir.glob("sigf-*.tar.gz"))
         self.assertEqual(len(tarballs), 1, f"Expected 1 sdist tarball, got {tarballs}")
 
         with tarfile.open(tarballs[0], "r:gz") as tf:
-            names = tf.getnames()
+            names = [n.replace("\\", "/") for n in tf.getnames()]
             self.assertTrue(
                 any(n.endswith("/nanobragg2_calibration.json") for n in names),
                 f"nanobragg2_calibration.json missing from sdist tarball! Contents: {names}",
             )
-            tf.extractall(path=unpack_dir)
+            if "filter" in inspect.signature(tf.extractall).parameters:
+                tf.extractall(path=unpack_dir, filter="data")
+            else:
+                tf.extractall(path=unpack_dir)
 
         extracted_roots = [p for p in unpack_dir.iterdir() if p.is_dir()]
         self.assertEqual(len(extracted_roots), 1)

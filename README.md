@@ -1,5 +1,7 @@
 # `SIGF` — Bi-Directional Diffraction `(F, SIGF)` Simulator & Blind Experimental Forensics
 
+[![CI](https://github.com/jmholton/SIGF/actions/workflows/ci.yml/badge.svg)](https://github.com/jmholton/SIGF/actions/workflows/ci.yml)
+
 Fast, standalone Python toolkit (`numpy` + `gemmi` only) for **both directions** of macromolecular X-ray diffraction error modeling:
 
 1. **Forward Simulation (`sim_reso_mtz.py` / `sim-reso-mtz`):** Generates realistic merged structure-factor & intensity MTZ datasets (`FreeR_flag`, `F`, `SIGF`, `DANO`, `SIGDANO`, `ISYM`, `Fplus`, `SIGFplus`, `Fminus`, `SIGFminus`, `IMEAN`, `SIGIMEAN`, `Iplus`, `SIGIplus`, `Iminus`, `SIGIminus`) from ground-truth amplitudes `F0` and a target resolution limit `d_min` (or physical beam/crystal/background/dose parameters) in **~0.2 s**, calibrated against `575` pixel-level `nanoBragg` + `nonBragg` + `XDS` + `XDSCONV` simulations (`18.2–518.2 Å²` Wilson $B$) and validated out-of-sample on `574` held-out datasets.
@@ -127,7 +129,7 @@ python -m unittest discover -s tests -v
 - `nanobragg2_calibration.json` — 115-point empirical calibration table (`B_Wilson = 18.2–518.2 Å²`).
 - `build_calibration_v2.py` — Reproducible calibration extractor from raw `nanoBragg2` `FreeRed.mtz` runs.
 - `tests/test_sigf.py` — Regression suite covering forward simulation, review fixes, physical/wedge modes, `sdist`/wheel packaging, strict RFC-8259 JSON, and SF-mmCIF deposition forensics.
-- `.github/workflows/ci.yml` — GitHub Actions CI across Python `3.9`–`3.12` (including `sdist` $\to$ wheel install verification).
+- `.github/workflows/ci.yml` — GitHub Actions CI across Python `3.9`–`3.14` on Linux, macOS, and Windows (including `sdist` $\to$ wheel install verification).
 - `pyproject.toml`, `setup.py`, & `MANIFEST.in` — PEP 621 package metadata, `sdist`/wheel data packaging (`nanobragg2_calibration.json`), and CLI entry points (`sim-reso-mtz`, `deduce-mtz-params`).
 - `LICENSE` — MIT License.
 
