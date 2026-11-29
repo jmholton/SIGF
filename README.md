@@ -108,12 +108,26 @@ Evaluated strictly out-of-sample on held-out seeds `.06–.10` (`574` Pilatus 6M
 
 ---
 
-## 6. Repository Structure
+## 6. Testing
+
+Run the self-contained regression and forensics suite with `pytest` or standard `unittest`:
+
+```bash
+pytest -v
+# or without pytest installed (e.g. under ccp4-python):
+python -m unittest discover -s tests -v
+```
+
+---
+
+## 7. Repository Structure
 
 - `sim_reso_mtz.py` — Forward simulator CLI & Python API (`--deduce` dispatches to the inverse solver).
 - `deduce_mtz_params.py` — Blind inverse experimental & processing forensics CLI & Python API.
 - `nanobragg2_calibration.json` — 115-point empirical calibration table (`B_Wilson = 18.2–518.2 Å²`).
 - `build_calibration_v2.py` — Reproducible calibration extractor from raw `nanoBragg2` `FreeRed.mtz` runs.
-- `pyproject.toml` & `setup.py` — PEP 621 package metadata, wheel data packaging (`nanobragg2_calibration.json`), and CLI entry points (`sim-reso-mtz`, `deduce-mtz-params`).
+- `tests/test_sigf.py` — Regression suite covering forward simulation, review fixes, physical/wedge modes, `sdist`/wheel packaging, strict RFC-8259 JSON, and SF-mmCIF deposition forensics.
+- `.github/workflows/ci.yml` — GitHub Actions CI across Python `3.9`–`3.12` (including `sdist` $\to$ wheel install verification).
+- `pyproject.toml`, `setup.py`, & `MANIFEST.in` — PEP 621 package metadata, `sdist`/wheel data packaging (`nanobragg2_calibration.json`), and CLI entry points (`sim-reso-mtz`, `deduce-mtz-params`).
 - `LICENSE` — MIT License.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sim_reso_mtz.py — Bi-directional nanoBragg2 / XDS / Aimless / XDSCONV diffraction simulator & inverse solver (v2.4.1).
+sim_reso_mtz.py — Bi-directional nanoBragg2 / XDS / Aimless / XDSCONV diffraction simulator & inverse solver (v2.4.5).
 
 Given a ground-truth structure-factor MTZ (F0) and a desired resolution limit d_min (Å) [or physical beam,
 crystal, background, mechanical, and dose parameters, or --deduce for blind inverse forensics], this tool:
@@ -36,6 +36,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import gemmi
 import numpy as np
+
+__version__ = "2.4.5"
 
 
 CRITERION_KEY: Dict[str, str] = {
@@ -817,6 +819,92 @@ def compute_sigi_deterministic_terms(
     return sig_i_det, mult_factor, mult_factor_pix, c_sig_cal, c_sig_nc
 
 
+def compute_scatter_and_sys_terms(
+    u_det: np.ndarray,
+    cal_p: Dict[str, Any],
+    mult_factor: np.ndarray,
+    mult_factor_pix: np.ndarray,
+    c_sig_cal: float,
+    c_sig_nc: float,
+    exp_cfg: Optional[Dict[str, Any]] = None,
+    noise_model: str = "nanobragg2",
+    a_stat_override: Optional[float] = None,
+    c_sys_override: Optional[float] = None,
+) -> Tuple[
+    np.ndarray,
+    np.ndarray,
+    Any,
+    float,
+    float,
+    Tuple[float, float, float],
+    Tuple[float, float, float],
+]:
+    """Single shared 3-knot intensity scatter & pixel-locked vs non-repeating systematic-error model
+    used by both analytical criterion solvers and per-reflection dataset simulation."""
+    a_u0 = float(a_stat_override if a_stat_override is not None else cal_p["a_stat"])
+    a_u1 = float(a_stat_override if a_stat_override is not None else cal_p.get("a_stat_u1", a_u0))
+    a_u2 = float(a_stat_override if a_stat_override is not None else cal_p.get("a_stat_u2", a_u1))
+    c_u0 = float(c_sys_override if c_sys_override is not None else cal_p["c_sysI"])
+    c_u1 = float(c_sys_override if c_sys_override is not None else cal_p.get("c_sysI_u1", c_u0))
+    c_u2 = float(c_sys_override if c_sys_override is not None else cal_p.get("c_sysI_u2", c_u1))
+    c_wbg = float(0.0 if c_sys_override is not None else cal_p.get("c_wbg", 0.0))
+    a_ind = float(cal_p.get("a_ind", 0.95))
+    c_ind = float(cal_p.get("c_sys_ind", 0.014))
+
+    if noise_model == "gaussian-i":
+        a0_eff, a1_eff, a2_eff = 1.0, 1.0, 1.0
+        c0_eff, c1_eff, c2_eff, c_wbg_eff = 0.0, 0.0, 0.0, 0.0
+        a_ind_eff, c_ind_eff = 1.0, 0.0
+    else:
+        a0_eff, a1_eff, a2_eff = a_u0, a_u1, a_u2
+        c0_eff, c1_eff, c2_eff, c_wbg_eff = c_u0, c_u1, c_u2, c_wbg
+        a_ind_eff, c_ind_eff = a_ind, c_ind
+        if a_stat_override is not None:
+            a_ind_eff = a0_eff
+        if c_sys_override is not None:
+            c_ind_eff = c0_eff * 0.35
+
+    wk0, wk1, wk2 = hat_weights_3(u_det, cal_p["u_sc_knots"])
+    a_stat_vec = np.sqrt(wk0 * (a0_eff ** 2) + wk1 * (a1_eff ** 2) + wk2 * (a2_eff ** 2))
+    c_sys_vec = np.sqrt(wk0 * (c0_eff ** 2) + wk1 * (c1_eff ** 2) + wk2 * (c2_eff ** 2))
+
+    exp_active = exp_cfg is not None and bool(exp_cfg.get("active", False))
+    if not exp_active or noise_model == "gaussian-i" or c_sys_override is not None:
+        c_ind_vec: Any = c_ind_eff
+    else:
+        assert exp_cfg is not None
+        f_cal = exp_cfg["f_cal"]
+        gp = max(exp_cfg["gamma_pix"], 0.02)
+        rad_sys_mean = 0.0025 * exp_cfg["dose_mgy"]
+        rad_sys_diff = 0.0040 * exp_cfg["dose_mgy"]
+        # Pixel-anchored calibration error floors at distinct pixel count (gamma_pix),
+        # whereas non-calibration errors (flicker, jitter, vibration, wobble) keep averaging with eff_obs!
+        c_cal_rem_mean_sq = np.maximum(
+            0.0, ((a_stat_vec * c_sig_cal) ** 2) * (mult_factor_pix ** 2 - mult_factor ** 2)
+        )
+        c_nc_rem_mean_sq = np.maximum(0.0, 1.0 - a_stat_vec ** 2) * ((mult_factor * c_sig_nc) ** 2)
+        c_sys_vec = np.sqrt(
+            ((c_sys_vec * f_cal) ** 2) / gp + c_cal_rem_mean_sq + c_nc_rem_mean_sq + rad_sys_mean ** 2
+        )
+        c_cal_rem_ind_sq = np.maximum(
+            0.0, 2.0 * ((a_ind_eff * c_sig_cal) ** 2) * (mult_factor_pix ** 2 - mult_factor ** 2)
+        )
+        c_nc_rem_ind_sq = np.maximum(0.0, 2.0 * (1.0 - a_ind_eff ** 2)) * ((mult_factor * c_sig_nc) ** 2)
+        c_ind_vec = np.sqrt(
+            ((c_ind_eff * f_cal) ** 2) / gp + c_cal_rem_ind_sq + c_nc_rem_ind_sq + rad_sys_diff ** 2
+        )
+
+    return (
+        a_stat_vec,
+        c_sys_vec,
+        c_ind_vec,
+        a_ind_eff,
+        c_wbg_eff,
+        (a0_eff, a1_eff, a2_eff),
+        (c0_eff, c1_eff, c2_eff),
+    )
+
+
 def eval_shell_criterion_metric(
     d_eval: float,
     bw_cand: float,
@@ -849,22 +937,17 @@ def eval_shell_criterion_metric(
         sp_rat = float(sp_rat_arr[0])
         if t_v < 1.0 and abs(sp_rat - 1.0) > 1e-4:
             t_v = max(0.02, t_v ** (sp_rat ** 0.5))
-        f_cal = exp_cfg["f_cal"]
-        gp = exp_cfg["gamma_pix"]
-        rad_sys = 0.0025 * exp_cfg["dose_mgy"]
     else:
         bg_mult_arr = None
-        f_cal = 1.0
-        gp = 1.0
-        rad_sys = 0.0
 
     b_form_cand = bw_cand - (b0_nom_ref - b0_form_ref)
     fp2_r = float(f_prot_sq(np.array(s2_val))) / float(f_prot_sq(np.array(0.0)))
     i_sig = max(1e-30, k0_in * fp2_r * math.exp(-2.0 * b_form_cand * s2_val) * max(t_v, 1e-4))
 
+    u_arr = np.array([u_val], dtype=np.float64)
     sig_i_arr, mf_arr, mfp_arr, c_sg_cal, c_sg_nc = compute_sigi_deterministic_terms(
         np.array([s_val], dtype=np.float64),
-        np.array([u_val], dtype=np.float64),
+        u_arr,
         np.array([i_sig], dtype=np.float64),
         cal_geom,
         scale_i,
@@ -875,25 +958,17 @@ def eval_shell_criterion_metric(
         bg_var_mult=bg_mult_arr,
     )
     sig_i = max(float(sig_i_arr[0]), 1e-30)
-    mult_fac = float(mf_arr[0])
-    mult_fac_pix = float(mfp_arr[0])
-
-    wk0, wk1, wk2 = hat_weights_3(np.array([u_val]), cal_geom["u_sc_knots"])
-    a_st = math.sqrt(
-        float(wk0[0]) * (float(cal_geom["a_stat"]) ** 2)
-        + float(wk1[0]) * (float(cal_geom.get("a_stat_u1", cal_geom["a_stat"])) ** 2)
-        + float(wk2[0]) * (float(cal_geom.get("a_stat_u2", cal_geom["a_stat"])) ** 2)
+    a_st_arr, c_sy_arr, _, _, _, _, _ = compute_scatter_and_sys_terms(
+        u_arr,
+        cal_geom,
+        mf_arr,
+        mfp_arr,
+        c_sg_cal,
+        c_sg_nc,
+        exp_cfg=exp_cfg,
     )
-    c_sy0 = math.sqrt(
-        float(wk0[0]) * (float(cal_geom["c_sysI"]) ** 2)
-        + float(wk1[0]) * (float(cal_geom.get("c_sysI_u1", cal_geom["c_sysI"])) ** 2)
-        + float(wk2[0]) * (float(cal_geom.get("c_sysI_u2", cal_geom["c_sysI"])) ** 2)
-    )
-    c_cal_rem_sq = max(0.0, (a_st * c_sg_cal) ** 2 * (mult_fac_pix ** 2 - mult_fac ** 2))
-    c_nc_rem_sq = max(0.0, 1.0 - a_st * a_st) * ((mult_fac * c_sg_nc) ** 2)
-    c_sy = math.sqrt(
-        (c_sy0 * f_cal) ** 2 / max(gp, 0.02) + c_cal_rem_sq + c_nc_rem_sq + rad_sys * rad_sys
-    )
+    a_st = float(a_st_arr[0])
+    c_sy = float(c_sy_arr[0])
     var_err = (a_st * sig_i) ** 2 + (c_sy * i_sig) ** 2
 
     if criterion in ("isig1.5", "isig2.0"):
@@ -1455,7 +1530,13 @@ def detect_input_columns(
         return f_col, f_minus_col, is_int, det_phi
 
     # 1. Explicit ground-truth columns (anomalous or merged) ALWAYS take priority over observed Fplus/Fminus!
-    for p_cand, m_cand in (("F0(+)", "F0(-)"), ("Fright(+)", "Fright(-)"), ("F_true(+)", "F_true(-)"), ("FC(+)", "FC(-)")):
+    for p_cand, m_cand in (
+        ("F0(+)", "F0(-)"),
+        ("F0+", "F0-"),
+        ("Fright(+)", "Fright(-)"),
+        ("F_true(+)", "F_true(-)"),
+        ("FC(+)", "FC(-)"),
+    ):
         if p_cand in labels and m_cand in labels:
             return p_cand, m_cand, False, det_phi
     for cand in ("F0", "Fright", "F_true", "FC", "FC_ALL", "FMODEL", "Fcalc"):
@@ -1517,21 +1598,8 @@ def compute_cc12_from_sigi(i_obs: np.ndarray, sig_i: np.ndarray) -> float:
     return var_sig / denom if denom > 0.0 else 0.0
 
 
-def simulate_dataset(args: argparse.Namespace) -> int:
-    t0 = time.perf_counter()
-
-    cal_path = Path(args.cal_file) if args.cal_file else Path(__file__).with_name("nanobragg2_calibration.json")
-    if not cal_path.is_file():
-        raise FileNotFoundError(f"Calibration file not found: {cal_path}")
-    cal = json.loads(cal_path.read_text(encoding="utf-8"))
-
-    if getattr(args, "apply_xds_b", False) and not args.quiet:
-        print(
-            "WARNING: --apply-xds-b is a deprecated v1 compatibility flag and has no additional effect "
-            "(calibrated T_xds(u) is enabled by default; pass --ideal-transfer to disable it).",
-            file=sys.stderr,
-        )
-
+def _load_input_mtz_data(args: argparse.Namespace) -> Dict[str, Any]:
+    """Load ground-truth MTZ and extract finite reflection arrays, optional phases, and FreeR flags."""
     mtz_in = gemmi.read_mtz_file(str(args.input_mtz))
     col_p, col_m, is_int_in, col_phi = detect_input_columns(
         mtz_in, args.f_col, args.f_minus_col, args.phi_col
@@ -1594,10 +1662,35 @@ def simulate_dataset(args: argparse.Namespace) -> int:
                 existing_freer = arr_in[valid_in, col_obj.idx].astype(np.float64)
                 break
 
-    # 1. Symmetry factors across ASU reflections
-    m_pg, m_max, is_centric, epsilon = compute_symmetry_factors(mtz_in.spacegroup, hkls)
+    return {
+        "mtz_in": mtz_in,
+        "col_p": col_p,
+        "col_m": col_m,
+        "hkls": hkls,
+        "d": d,
+        "s2": s2,
+        "fp0": fp0,
+        "fm0": fm0,
+        "f0_mean": f0_mean,
+        "i0_mean": i0_mean,
+        "has_anom_in": has_anom_in,
+        "phi_true": phi_true,
+        "existing_freer": existing_freer,
+    }
 
-    # 2. Estimate intrinsic Wilson B0 and intensity scale of input F0
+
+def _resolve_wilson_and_cutoff_geometry(
+    args: argparse.Namespace,
+    cal: Dict[str, Any],
+    mtz_in: gemmi.Mtz,
+    d: np.ndarray,
+    s2: np.ndarray,
+    i0_mean: np.ndarray,
+    m_pg: np.ndarray,
+    m_max: int,
+    epsilon: np.ndarray,
+) -> Dict[str, Any]:
+    """Estimate input F0 Wilson scale/B0 and map target d_min or physical experiment to detector geometry."""
     k0_ref = float(cal["K0_ref_1aho"])
     b0_form_ref = float(cal["B0_form_1aho"])
     b0_nom_ref = float(cal.get("B0_nominal_1aho", 18.2))
@@ -1614,7 +1707,6 @@ def simulate_dataset(args: argparse.Namespace) -> int:
     scale_i = k0_in / k0_ref
     exp_cfg = resolve_experimental_config(args, float(mtz_in.cell.volume), scale_i)
 
-    # 3. Map desired d_min -> calibrated B_Wilson, geometry, transfer T_xds(u), and SIGIMEAN model
     if not exp_cfg["active"]:
         d_min_eff = float(args.d_min)
         d_emergent = d_min_eff
@@ -1665,7 +1757,6 @@ def simulate_dataset(args: argparse.Namespace) -> int:
             return cg, d_edg_loc, d_cor_loc, d_mtz_loc, d_ref_mm_loc, d_ref_mm_loc
 
         if float(args.d_min) <= 0.0:
-            # Forward auto-d_min mode: crystal B_Wilson (+ radiation dose) determines emergent d_min
             if args.delta_B is not None:
                 delta_b_init = float(args.delta_B)
             elif args.B_wilson is not None:
@@ -1684,7 +1775,6 @@ def simulate_dataset(args: argparse.Namespace) -> int:
             d_min_eff = d_emergent
             cal_p, d_edg, d_cor, d_mtz_min, dist_mm, dist_ref_mm = _geom_for_d(d_min_eff)
         elif args.B_wilson is not None or args.delta_B is not None:
-            # Forward explicit-B mode with user-specified nominal d_min
             d_min_eff = float(args.d_min)
             if args.delta_B is not None:
                 delta_b_init = float(args.delta_B)
@@ -1707,7 +1797,6 @@ def simulate_dataset(args: argparse.Namespace) -> int:
                 d_min_floor=max(0.55, d_in_min_all),
             )
         else:
-            # Inverse target-d_min mode: solve for crystal B_Wilson that achieves d_min under exp_cfg
             d_min_eff = float(args.d_min)
             cal_p, d_edg, d_cor, d_mtz_min, dist_mm, dist_ref_mm = _geom_for_d(d_min_eff)
             b_geom_tmp = float(cal_p["B_Wilson"])
@@ -1741,16 +1830,13 @@ def simulate_dataset(args: argparse.Namespace) -> int:
         b_geom_ref = float(cal_p["B_Wilson"])
         cal_p["d_crit"] = d_emergent
 
-    b_form_final = b0_form_used + delta_b
-
-    # 4. Apply resolution cutoff (default 'corner' uses calibrated FreeRed.mtz d_mtz_min)
     if args.cutoff == "corner":
         d_cut = d_mtz_min
     elif args.cutoff == "edge":
         d_cut = d_edg
     elif args.cutoff == "dmin":
         d_cut = d_min_eff
-    else:  # "input"
+    else:
         d_cut = float(np.min(d))
 
     d_in_min = float(np.min(d))
@@ -1760,28 +1846,52 @@ def simulate_dataset(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    keep_cut = d >= d_cut if args.cutoff == "corner" else d >= (d_cut - 1e-6)
-    hkls = hkls[keep_cut]
-    d = d[keep_cut]
-    s2 = s2[keep_cut]
-    fp0 = fp0[keep_cut]
-    fm0 = fm0[keep_cut]
-    f0_mean = f0_mean[keep_cut]
-    m_pg = m_pg[keep_cut]
-    is_centric = is_centric[keep_cut]
-    epsilon = epsilon[keep_cut]
-    if phi_true is not None:
-        phi_true = phi_true[keep_cut]
-    if existing_freer is not None:
-        existing_freer = existing_freer[keep_cut]
+    return {
+        "k0_in": k0_in,
+        "scale_i": scale_i,
+        "b0_form_ref": b0_form_ref,
+        "b0_nom_ref": b0_nom_ref,
+        "b0_nom_used": b0_nom_used,
+        "b0_form_used": b0_form_used,
+        "b_wilson": b_wilson,
+        "delta_b": delta_b,
+        "b_form_final": b0_form_used + delta_b,
+        "b_geom_ref": b_geom_ref,
+        "cal_p": cal_p,
+        "d_edg": d_edg,
+        "d_cor": d_cor,
+        "d_mtz_min": d_mtz_min,
+        "dist_mm": dist_mm,
+        "dist_ref_mm": dist_ref_mm,
+        "d_min_eff": d_min_eff,
+        "d_emergent": d_emergent,
+        "d_cut": d_cut,
+        "exp_cfg": exp_cfg,
+    }
 
+
+def _compute_transfer_and_observation_masks(
+    args: argparse.Namespace,
+    rng: np.random.Generator,
+    d: np.ndarray,
+    s2: np.ndarray,
+    fp0: np.ndarray,
+    fm0: np.ndarray,
+    has_anom_in: bool,
+    m_pg: np.ndarray,
+    m_max: int,
+    is_centric: np.ndarray,
+    epsilon: np.ndarray,
+    geom: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Compute attenuated ground truth, XDS spot-profile transfer, background shifts, and completeness masks."""
     n_ref = len(d)
-    if n_ref == 0:
-        raise ValueError(f"No reflections remain after applying d >= {d_cut:.3f} A cutoff.")
+    delta_b = geom["delta_b"]
+    d_edg = geom["d_edg"]
+    cal_p = geom["cal_p"]
+    exp_cfg = geom["exp_cfg"]
+    b_wilson = geom["b_wilson"]
 
-    rng = np.random.default_rng(args.seed)
-
-    # 5. Pure physical ground truth F_true, I_true at target B_Wilson (uncorrupted by XDS spot-profile roll-off)
     atten_f = np.exp(-delta_b * s2)
     fp_true = fp0 * atten_f
     fm_true = fm0 * atten_f
@@ -1794,7 +1904,6 @@ def simulate_dataset(args: argparse.Namespace) -> int:
     i_true = 0.5 * (ip_true + im_true)
     f_true = np.sqrt(i_true)
 
-    # 6. Detector coordinate u = d_edge / d, XDS transfer T_xds(u), background offset, & completeness mask
     u_det = d_edg / d
     f_ring = np.where(
         u_det <= 1.0,
@@ -1802,12 +1911,12 @@ def simulate_dataset(args: argparse.Namespace) -> int:
         np.maximum(1.0 - (4.0 / math.pi) * np.arccos(np.clip(1.0 / u_det, -1.0, 1.0)), 0.22),
     )
     f_p2_rel = f_prot_sq(s2) / float(f_prot_sq(np.array(0.0)))
-    i_wil = np.maximum(epsilon * k0_in * f_p2_rel * np.exp(-2.0 * b_form_final * s2), 1e-12)
+    i_wil = np.maximum(epsilon * geom["k0_in"] * f_p2_rel * np.exp(-2.0 * geom["b_form_final"] * s2), 1e-12)
 
     s_mag = np.sqrt(s2)
     if exp_cfg["active"]:
         bg_var_mult, spot_w_ratio = compute_exp_background_and_spot_factors(
-            s_mag, b_wilson, b_geom_ref, dist_mm, dist_ref_mm, exp_cfg
+            s_mag, b_wilson, geom["b_geom_ref"], geom["dist_mm"], geom["dist_ref_mm"], exp_cfg
         )
     else:
         bg_var_mult = None
@@ -1827,8 +1936,6 @@ def simulate_dataset(args: argparse.Namespace) -> int:
             )
         bg_u = np.interp(u_det, cal_p["u_bg_knots"], cal_p["beta_bg"])
 
-        # High-u within-shell XDS profile-fitting vs direct-summation intensity capture non-linearity
-        # (mean-preserving per resolution shell; ramps in only where T_xds(u) rolls off above u=0.56)
         delta_nl_u1 = float(cal_p.get("delta_nl_u1", 0.0))
         if abs(delta_nl_u1) > 1e-6:
             r_iw = i_true / i_wil
@@ -1849,7 +1956,6 @@ def simulate_dataset(args: argparse.Namespace) -> int:
         else:
             f_nl = np.ones(n_ref, dtype=np.float64)
 
-        # Per-dataset radial-ring background fluctuation strictly outside d_crit (u > u_lim_sim)
         sig_bg_cor = float(cal_p.get("sigma_bg_cor", 0.0))
         if sig_bg_cor > 1e-5:
             u_lim_sim = d_edg / max(float(cal_p["d_crit"]), 0.5)
@@ -1883,18 +1989,55 @@ def simulate_dataset(args: argparse.Namespace) -> int:
             obs_m_wedge = np.where(is_centric, obs_p_wedge, obs_mask & (rng.random(n_ref) < p_mate_ac))
             obs_mask = obs_p_wedge | obs_m_wedge
 
-    # 7. Simulate realistic SIGIMEAN calibrated in the XDS-attenuated intensity frame (shared model)
+    return {
+        "f_true": f_true,
+        "i_true": i_true,
+        "ip_xds": ip_xds,
+        "im_xds": im_xds,
+        "i_xds": i_xds,
+        "i_wil": i_wil,
+        "s_mag": s_mag,
+        "u_det": u_det,
+        "f_ring": f_ring,
+        "t_u": t_u,
+        "bg_u": bg_u,
+        "bg_var_mult": bg_var_mult,
+        "obs_mask": obs_mask,
+        "obs_p_wedge": obs_p_wedge,
+        "obs_m_wedge": obs_m_wedge,
+    }
+
+
+def _simulate_intensities_and_amplitudes(
+    args: argparse.Namespace,
+    rng: np.random.Generator,
+    cal: Dict[str, Any],
+    s2: np.ndarray,
+    m_pg: np.ndarray,
+    m_max: int,
+    is_centric: np.ndarray,
+    epsilon: np.ndarray,
+    has_anom_in: bool,
+    geom: Dict[str, Any],
+    tr: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Draw SIGIMEAN, Friedel-mate intensities, and French-Wilson / XDSCONV truncated amplitudes."""
+    n_ref = len(s2)
+    cal_p = geom["cal_p"]
+    exp_cfg = geom["exp_cfg"]
+    u_det = tr["u_det"]
+
     sig_i_det, mult_factor, mult_factor_pix, c_sig_cal, c_sig_nc = compute_sigi_deterministic_terms(
-        s_mag,
+        tr["s_mag"],
         u_det,
-        i_xds,
+        tr["i_xds"],
         cal_p,
-        scale_i,
+        geom["scale_i"],
         m_max,
         m_pg.astype(np.float64),
-        f_ring,
+        tr["f_ring"],
         exp_cfg=exp_cfg,
-        bg_var_mult=bg_var_mult,
+        bg_var_mult=tr["bg_var_mult"],
     )
     rms_si = float(cal_p["rms_ln_si"])
     rms_si_cor = float(cal_p.get("rms_ln_si_cor", rms_si))
@@ -1903,67 +2046,49 @@ def simulate_dataset(args: argparse.Namespace) -> int:
     eta_sig = np.clip(rng.normal(0.0, 1.0, size=n_ref) * rms_si_vec, -2.5 * rms_si_vec, 2.5 * rms_si_vec)
     sig_i_base = sig_i_det * np.exp(eta_sig)
 
-    # 8. Draw noisy intensities and convert to amplitudes
-    a_u0 = float(args.a_stat if args.a_stat is not None else cal_p["a_stat"])
-    a_u1 = float(args.a_stat if args.a_stat is not None else cal_p.get("a_stat_u1", a_u0))
-    a_u2 = float(args.a_stat if args.a_stat is not None else cal_p.get("a_stat_u2", a_u1))
-    c_u0 = float(args.c_sys if args.c_sys is not None else cal_p["c_sysI"])
-    c_u1 = float(args.c_sys if args.c_sys is not None else cal_p.get("c_sysI_u1", c_u0))
-    c_u2 = float(args.c_sys if args.c_sys is not None else cal_p.get("c_sysI_u2", c_u1))
-    c_wbg = float(0.0 if args.c_sys is not None else cal_p.get("c_wbg", 0.0))
-    a_ind = float(cal_p["a_ind"])
-    c_ind = float(cal_p["c_sys_ind"])
-
     write_anom = bool(args.anomalous or (has_anom_in and not args.no_anomalous))
+    (
+        a_stat_vec,
+        c_sys_vec,
+        c_ind_vec,
+        a_ind_eff,
+        c_wbg_eff,
+        a_knots_eff,
+        c_knots_eff,
+    ) = compute_scatter_and_sys_terms(
+        u_det,
+        cal_p,
+        mult_factor,
+        mult_factor_pix,
+        c_sig_cal,
+        c_sig_nc,
+        exp_cfg=exp_cfg,
+        noise_model=args.noise_model,
+        a_stat_override=args.a_stat,
+        c_sys_override=args.c_sys,
+    )
+    sig_wbg = c_wbg_eff * (tr["i_wil"] * tr["t_u"]) * np.clip((0.85 - u_det) / 0.15, 0.0, 1.0)
 
-    if args.noise_model == "gaussian-i":
-        a0_eff, a1_eff, a2_eff = 1.0, 1.0, 1.0
-        c0_eff, c1_eff, c2_eff, c_wbg_eff = 0.0, 0.0, 0.0, 0.0
-        a_ind_eff, c_ind_eff = 1.0, 0.0
-    else:
-        a0_eff, a1_eff, a2_eff = a_u0, a_u1, a_u2
-        c0_eff, c1_eff, c2_eff, c_wbg_eff = c_u0, c_u1, c_u2, c_wbg
-        a_ind_eff, c_ind_eff = a_ind, c_ind
-        if args.a_stat is not None:
-            a_ind_eff = a0_eff
-        if args.c_sys is not None:
-            c_ind_eff = c0_eff * 0.35
-
-    wk0, wk1, wk2 = hat_weights_3(u_det, cal_p["u_sc_knots"])
-    a_stat_vec = np.sqrt(wk0 * (a0_eff ** 2) + wk1 * (a1_eff ** 2) + wk2 * (a2_eff ** 2))
-    c_sys_vec = np.sqrt(wk0 * (c0_eff ** 2) + wk1 * (c1_eff ** 2) + wk2 * (c2_eff ** 2))
-    if not exp_cfg["active"] or args.noise_model == "gaussian-i":
-        c_ind_vec: Any = c_ind_eff
-    elif args.c_sys is not None:
-        c_ind_vec = c_ind_eff
-    else:
-        f_cal = exp_cfg["f_cal"]
-        gp = max(exp_cfg["gamma_pix"], 0.02)
-        rad_sys_mean = 0.0025 * exp_cfg["dose_mgy"]
-        rad_sys_diff = 0.0040 * exp_cfg["dose_mgy"]
-        # Pixel-anchored calibration error floors at distinct pixel count (gamma_pix),
-        # whereas non-calibration errors (flicker, jitter, vibration, wobble) keep averaging with eff_obs!
-        c_cal_rem_mean_sq = np.maximum(0.0, ((a_stat_vec * c_sig_cal) ** 2) * (mult_factor_pix ** 2 - mult_factor ** 2))
-        c_nc_rem_mean_sq = np.maximum(0.0, 1.0 - a_stat_vec ** 2) * ((mult_factor * c_sig_nc) ** 2)
-        c_sys_vec = np.sqrt(
-            ((c_sys_vec * f_cal) ** 2) / gp + c_cal_rem_mean_sq + c_nc_rem_mean_sq + rad_sys_mean ** 2
-        )
-        c_cal_rem_ind_sq = np.maximum(0.0, 2.0 * ((a_ind_eff * c_sig_cal) ** 2) * (mult_factor_pix ** 2 - mult_factor ** 2))
-        c_nc_rem_ind_sq = np.maximum(0.0, 2.0 * (1.0 - a_ind_eff ** 2)) * ((mult_factor * c_sig_nc) ** 2)
-        c_ind_vec = np.sqrt(
-            ((c_ind_eff * f_cal) ** 2) / gp + c_cal_rem_ind_sq + c_nc_rem_ind_sq + rad_sys_diff ** 2
-        )
-    sig_wbg = c_wbg_eff * (i_wil * t_u) * np.clip((0.85 - u_det) / 0.15, 0.0, 1.0)
+    obs_mask = tr["obs_mask"]
+    obs_p_wedge = tr["obs_p_wedge"]
+    obs_m_wedge = tr["obs_m_wedge"]
+    fp_obs = sig_fp = fm_obs = sig_fm = dano = sig_dano = isym = ip_obs = sig_ip = im_obs = sig_im = None
 
     if args.noise_model == "gaussian-f":
         sig_i_rep = np.where(obs_mask, sig_i_base, np.nan)
-        f_center = np.sqrt(i_xds)
+        f_center = np.sqrt(tr["i_xds"])
         sigma_prior0 = estimate_shell_sigma_prior(
-            s2, np.where(obs_mask, i_xds, np.nan), sig_i_rep, epsilon, k0_in, b_form_final, mode="smooth"
+            s2,
+            np.where(obs_mask, tr["i_xds"], np.nan),
+            sig_i_rep,
+            epsilon,
+            geom["k0_in"],
+            geom["b_form_final"],
+            mode="smooth",
         )
         min_isigi_gf = float(args.fw_min_isigi if args.fw_min_isigi is not None else -3.7)
         _, sig_f = french_wilson_vectorized(
-            np.where(obs_mask, i_xds, np.nan), sig_i_rep, sigma_prior0, is_centric, min_isigi=min_isigi_gf
+            np.where(obs_mask, tr["i_xds"], np.nan), sig_i_rep, sigma_prior0, is_centric, min_isigi=min_isigi_gf
         )
         z_f = rng.normal(0.0, 1.0, size=n_ref)
         f_obs = np.where(obs_mask & np.isfinite(sig_f), np.abs(f_center + sig_f * z_f), np.nan)
@@ -1971,14 +2096,9 @@ def simulate_dataset(args: argparse.Namespace) -> int:
         sig_i_out = sig_i_rep
         write_anom = False
     else:
-        # Generate Friedel-mate intensities (I+, I-) via exact orthogonal sum/difference coordinates
-        # so merged Var(IMEAN) == (a_stat*SIGI)^2 + (c_sys*I)^2 + sig_wbg^2 AND
-        # Var(I+ - I-) == (a_ind*SIGD)^2 + 2*(c_ind*I)^2.
-        # Multiplicative systematic error smoothly blends Gaussian (at low B <= 25) into unit-variance
-        # clipped Student-t (df=5, [-5.5, 5.5] / 1.26681 => Var=1 at B >= 35) matching subcrystal spot splitting.
         z_sum = rng.normal(0.0, 1.0, size=n_ref)
         z_diff = rng.normal(0.0, 1.0, size=n_ref)
-        w_t5 = 0.0 if args.noise_model == "gaussian-i" else float(np.clip((b_wilson - 25.0) / 10.0, 0.0, 1.0))
+        w_t5 = 0.0 if args.noise_model == "gaussian-i" else float(np.clip((geom["b_wilson"] - 25.0) / 10.0, 0.0, 1.0))
         z_sys_sum = math.sqrt(1.0 - w_t5) * rng.normal(0.0, 1.0, size=n_ref) + math.sqrt(w_t5) * (
             np.clip(rng.standard_t(5.0, size=n_ref), -5.5, 5.5) / 1.26681
         )
@@ -2000,13 +2120,13 @@ def simulate_dataset(args: argparse.Namespace) -> int:
         g_sys_p = np.exp(np.clip(s_p, -0.6, 0.6) - 0.5 * var_sp)
         g_sys_m = np.exp(np.clip(s_m, -0.6, 0.6) - 0.5 * var_sp)
 
-        bg_shift = bg_u * sig_i_base
-        ip_ac = ip_xds * g_sys_p + bg_shift + e_stat_p
-        im_ac = im_xds * g_sys_m + bg_shift + e_stat_m
+        bg_shift = tr["bg_u"] * sig_i_base
+        ip_ac = tr["ip_xds"] * g_sys_p + bg_shift + e_stat_p
+        im_ac = tr["im_xds"] * g_sys_m + bg_shift + e_stat_m
 
         sig_ic = sig_i_base
         g_sys_c = np.exp(np.clip(c_sys_vec * z_sys_sum, -0.6, 0.6) - 0.5 * (c_sys_vec * c_sys_vec))
-        ic_obs = i_xds * g_sys_c + bg_u * sig_ic + a_stat_vec * sig_ic * z_sum + e_wbg
+        ic_obs = tr["i_xds"] * g_sys_c + tr["bg_u"] * sig_ic + a_stat_vec * sig_ic * z_sum + e_wbg
 
         wp = 1.0 / (sig_ip * sig_ip)
         wm = 1.0 / (sig_im * sig_im)
@@ -2060,7 +2180,7 @@ def simulate_dataset(args: argparse.Namespace) -> int:
         else:
             min_isigi = float(args.fw_min_isigi if args.fw_min_isigi is not None else -3.7)
             sigma_prior = estimate_shell_sigma_prior(
-                s2, i_obs, sig_i_out, epsilon, k0_in, b_form_final, mode=args.truncate_mode
+                s2, i_obs, sig_i_out, epsilon, geom["k0_in"], geom["b_form_final"], mode=args.truncate_mode
             )
             f_obs, sig_f = french_wilson_vectorized(i_obs, sig_i_out, sigma_prior, is_centric, min_isigi=min_isigi)
             if write_anom:
@@ -2070,7 +2190,9 @@ def simulate_dataset(args: argparse.Namespace) -> int:
                     ok_pa = np.isfinite(fp_obs) & np.isfinite(sig_fp)
                     ok_ma = np.isfinite(fm_obs) & np.isfinite(sig_fm)
                     dano = np.where(is_centric, 0.0, np.where(ok_pa & ok_ma, fp_obs - fm_obs, np.nan))
-                    sig_dano = np.where(is_centric, 0.0, np.where(ok_pa & ok_ma, np.sqrt(sig_fp * sig_fp + sig_fm * sig_fm), np.nan))
+                    sig_dano = np.where(
+                        is_centric, 0.0, np.where(ok_pa & ok_ma, np.sqrt(sig_fp * sig_fp + sig_fm * sig_fm), np.nan)
+                    )
                     dano = np.where(np.isfinite(f_obs), dano, np.nan)
                     sig_dano = np.where(np.isfinite(f_obs), sig_dano, np.nan)
                     isym = np.where(
@@ -2085,13 +2207,42 @@ def simulate_dataset(args: argparse.Namespace) -> int:
                     sig_dano = np.where(np.isfinite(f_obs), sig_dano, np.nan)
                     isym = np.where(np.isfinite(f_obs), 0.0, np.nan)
 
-    # 9. FreeR_flag (0 .. N_bins-1 CCP4 convention, default 0..19)
+    return {
+        "write_anom": write_anom,
+        "f_obs": f_obs,
+        "sig_f": sig_f,
+        "i_obs": i_obs,
+        "sig_i_out": sig_i_out,
+        "fp_obs": fp_obs,
+        "sig_fp": sig_fp,
+        "fm_obs": fm_obs,
+        "sig_fm": sig_fm,
+        "dano": dano,
+        "sig_dano": sig_dano,
+        "isym": isym,
+        "ip_obs": ip_obs,
+        "sig_ip": sig_ip,
+        "im_obs": im_obs,
+        "sig_im": sig_im,
+        "c_sys_vec": c_sys_vec,
+        "a_knots_eff": a_knots_eff,
+        "c_knots_eff": c_knots_eff,
+    }
+
+
+def _resolve_freer_flags(
+    args: argparse.Namespace,
+    rng: np.random.Generator,
+    existing_freer: Optional[np.ndarray],
+    n_ref: int,
+) -> np.ndarray:
+    """Preserve existing FreeR_flag, deterministically fill partial NaNs, or generate a fresh set."""
     n_bins_free = max(2, int(round(1.0 / max(args.free_fraction, 0.005))))
     if existing_freer is not None:
         fin_fr = np.isfinite(existing_freer)
         if np.all(fin_fr):
-            freer = existing_freer
-        elif np.any(fin_fr):
+            return existing_freer
+        if np.any(fin_fr):
             n_miss_fr = int(np.sum(~fin_fr))
             n_bins_ext = max(n_bins_free, int(np.nanmax(existing_freer[fin_fr])) + 1)
             fr_rng = np.random.default_rng(args.freer_seed if args.freer_seed is not None else 20260101)
@@ -2103,21 +2254,37 @@ def simulate_dataset(args: argparse.Namespace) -> int:
                     f"and assigned deterministic FreeR bins (0..{n_bins_ext - 1}) to the missing reflections.",
                     file=sys.stderr,
                 )
-        else:
-            fr_rng = np.random.default_rng(args.freer_seed) if args.freer_seed is not None else rng
-            freer = fr_rng.integers(0, n_bins_free, size=n_ref).astype(np.float64)
-            if not args.quiet:
-                print(
-                    "WARNING: Input FreeR_flag column contained only NaN values; generated fresh FreeR_flag set.",
-                    file=sys.stderr,
-                )
-    elif args.freer_seed is not None:
-        fr_rng = np.random.default_rng(args.freer_seed)
+            return freer
+        fr_rng = np.random.default_rng(args.freer_seed) if args.freer_seed is not None else rng
         freer = fr_rng.integers(0, n_bins_free, size=n_ref).astype(np.float64)
-    else:
-        freer = rng.integers(0, n_bins_free, size=n_ref).astype(np.float64)
+        if not args.quiet:
+            print(
+                "WARNING: Input FreeR_flag column contained only NaN values; generated fresh FreeR_flag set.",
+                file=sys.stderr,
+            )
+        return freer
+    if args.freer_seed is not None:
+        fr_rng = np.random.default_rng(args.freer_seed)
+        return fr_rng.integers(0, n_bins_free, size=n_ref).astype(np.float64)
+    return rng.integers(0, n_bins_free, size=n_ref).astype(np.float64)
 
-    # 10. Assemble output Gemmi MTZ
+
+def _write_simulated_mtz(
+    args: argparse.Namespace,
+    mtz_in: gemmi.Mtz,
+    hkls: np.ndarray,
+    freer: np.ndarray,
+    phi_true: Optional[np.ndarray],
+    geom: Dict[str, Any],
+    tr: Dict[str, Any],
+    sim: Dict[str, Any],
+) -> Tuple[Path, int]:
+    """Assemble and write output Gemmi MTZ file."""
+    exp_cfg = geom["exp_cfg"]
+    d_min_eff = geom["d_min_eff"]
+    b_wilson = geom["b_wilson"]
+    delta_b = geom["delta_b"]
+
     mtz_out = gemmi.Mtz(with_base=True)
     mtz_out.spacegroup = mtz_in.spacegroup
     mtz_out.set_cell_for_all(mtz_in.cell)
@@ -2128,7 +2295,7 @@ def simulate_dataset(args: argparse.Namespace) -> int:
         ]
     else:
         mtz_out.history = [
-            f"sim_reso_mtz v2: d={d_min_eff:.3f}A({args.criterion},em={d_emergent:.3f}A) BW={b_wilson:.2f} dB={delta_b:.2f} s={args.seed}",
+            f"sim_reso_mtz v2: d={d_min_eff:.3f}A({args.criterion},em={geom['d_emergent']:.3f}A) BW={b_wilson:.2f} dB={delta_b:.2f} s={args.seed}",
             f"Exp: Vi={exp_cfg['v_illum_um3']:.1f}um3 bm={exp_cfg['beam_size_um']:.1f}um flx={exp_cfg['flux_phs']:.1e} t={exp_cfg['exposure_s']:.1f}s w={exp_cfg['wedge_deg']:.0f}d",
             f"Err: wl={exp_cfg['wavelength_A']:.4f}A wat={exp_cfg['water_um']:.0f}um cal={exp_cfg['calib_err']:.4f} ncal={exp_cfg['sigma_noncal']:.4f} dose={exp_cfg['dose_mgy']:.1f}MGy",
         ]
@@ -2155,9 +2322,9 @@ def simulate_dataset(args: argparse.Namespace) -> int:
 
     mtz_out.add_column("F", "F", dataset_id=ds.id)
     mtz_out.add_column("SIGF", "Q", dataset_id=ds.id)
-    cols_data.extend([f_obs.astype(np.float32), sig_f.astype(np.float32)])
+    cols_data.extend([sim["f_obs"].astype(np.float32), sim["sig_f"].astype(np.float32)])
 
-    if write_anom:
+    if sim["write_anom"]:
         mtz_out.add_column("DANO", "D", dataset_id=ds.id)
         mtz_out.add_column("SIGDANO", "Q", dataset_id=ds.id)
         mtz_out.add_column("ISYM", "Y", dataset_id=ds.id)
@@ -2167,149 +2334,239 @@ def simulate_dataset(args: argparse.Namespace) -> int:
         mtz_out.add_column("SIGFminus", "L", dataset_id=ds.id)
         cols_data.extend(
             [
-                dano.astype(np.float32),
-                sig_dano.astype(np.float32),
-                isym.astype(np.float32),
-                fp_obs.astype(np.float32),
-                sig_fp.astype(np.float32),
-                fm_obs.astype(np.float32),
-                sig_fm.astype(np.float32),
+                sim["dano"].astype(np.float32),
+                sim["sig_dano"].astype(np.float32),
+                sim["isym"].astype(np.float32),
+                sim["fp_obs"].astype(np.float32),
+                sim["sig_fp"].astype(np.float32),
+                sim["fm_obs"].astype(np.float32),
+                sim["sig_fm"].astype(np.float32),
             ]
         )
 
     mtz_out.add_column("IMEAN", "J", dataset_id=ds.id)
     mtz_out.add_column("SIGIMEAN", "Q", dataset_id=ds.id)
-    cols_data.extend([i_obs.astype(np.float32), sig_i_out.astype(np.float32)])
+    cols_data.extend([sim["i_obs"].astype(np.float32), sim["sig_i_out"].astype(np.float32)])
 
-    if write_anom:
+    if sim["write_anom"]:
         mtz_out.add_column("Iplus", "K", dataset_id=ds.id)
         mtz_out.add_column("SIGIplus", "M", dataset_id=ds.id)
         mtz_out.add_column("Iminus", "K", dataset_id=ds.id)
         mtz_out.add_column("SIGIminus", "M", dataset_id=ds.id)
         cols_data.extend(
             [
-                ip_obs.astype(np.float32),
-                sig_ip.astype(np.float32),
-                im_obs.astype(np.float32),
-                sig_im.astype(np.float32),
+                sim["ip_obs"].astype(np.float32),
+                sim["sig_ip"].astype(np.float32),
+                sim["im_obs"].astype(np.float32),
+                sim["sig_im"].astype(np.float32),
             ]
         )
 
     if args.keep_true:
         mtz_out.add_column("F_true", "F", dataset_id=ds.id)
         mtz_out.add_column("I_true", "J", dataset_id=ds.id)
-        cols_data.extend([f_true.astype(np.float32), i_true.astype(np.float32)])
+        cols_data.extend([tr["f_true"].astype(np.float32), tr["i_true"].astype(np.float32)])
         if phi_true is not None:
             mtz_out.add_column("PHI_true", "P", dataset_id=ds.id)
             cols_data.append(phi_true.astype(np.float32))
 
-    data_mat = np.column_stack(cols_data)
-    mtz_out.set_data(data_mat)
-
+    mtz_out.set_data(np.column_stack(cols_data))
     out_path = Path(args.output) if args.output else Path(f"sim_{d_min_eff:.2f}A.mtz")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     mtz_out.write_to_file(str(out_path))
+    return out_path, len(mtz_out.columns)
 
+
+def _print_simulation_summary(
+    args: argparse.Namespace,
+    mtz_in: gemmi.Mtz,
+    col_p: str,
+    col_m: Optional[str],
+    d: np.ndarray,
+    s2: np.ndarray,
+    geom: Dict[str, Any],
+    tr: Dict[str, Any],
+    sim: Dict[str, Any],
+    out_path: Path,
+    n_cols: int,
+    elapsed: float,
+) -> None:
+    """Print diagnostic simulation summary to stdout."""
+    n_ref = len(d)
+    f_obs = sim["f_obs"]
+    sig_f = sim["sig_f"]
+    i_obs = sim["i_obs"]
+    sig_i_out = sim["sig_i_out"]
+    f_true = tr["f_true"]
+    i_true = tr["i_true"]
+    d_min_eff = geom["d_min_eff"]
+    exp_cfg = geom["exp_cfg"]
+
+    v_f = np.isfinite(f_obs) & np.isfinite(sig_f) & (sig_f > 0.0)
+    in_res = v_f & (d >= d_min_eff)
+    r_f_kb = float("nan")
+    r_f_sh = float("nan")
+    if int(in_res.sum()) > 20 and np.sum(f_true[in_res]) > 0:
+        idx_in = np.flatnonzero(in_res)
+        ord_in = idx_in[np.argsort(s2[idx_in])]
+        n_sh = min(20, max(2, len(ord_in) // 15))
+        xs, ys, ws = [], [], []
+        loc_i = np.ones(n_ref, dtype=np.float64)
+        for ch in np.array_split(ord_in, n_sh):
+            so, st = float(np.sum(i_obs[ch])), float(np.sum(i_true[ch]))
+            if so > 0 and st > 0:
+                xs.append(float(np.mean(s2[ch])))
+                ys.append(math.log(st / so))
+                ws.append(len(ch))
+                loc_i[ch] = st / so
+        if len(xs) >= 2:
+            slp, icp = np.polyfit(xs, ys, 1, w=np.sqrt(ws))
+            sc_kb = np.sqrt(np.exp(icp + slp * s2[in_res]))
+            r_f_kb = float(np.sum(np.abs(f_obs[in_res] * sc_kb - f_true[in_res])) / np.sum(f_true[in_res]))
+        r_f_sh = float(
+            np.sum(np.abs(f_obs[in_res] * np.sqrt(loc_i[in_res]) - f_true[in_res])) / np.sum(f_true[in_res])
+        )
+
+    sh = np.isfinite(i_obs) & np.isfinite(sig_i_out) & (np.abs(d - d_min_eff) <= 0.05 * d_min_eff)
+    if sh.sum() < 25:
+        idx_near = np.argsort(np.abs(np.where(np.isfinite(i_obs), d, 1e9) - d_min_eff))[: min(80, n_ref)]
+        sh = np.zeros(n_ref, dtype=bool)
+        sh[idx_near] = np.isfinite(i_obs[idx_near])
+    cc_true_sh = (
+        float(np.corrcoef(i_obs[sh], i_true[sh])[0, 1])
+        if sh.sum() >= 5 and np.std(i_true[sh]) > 0
+        else float("nan")
+    )
+    cc12_sh = compute_cc12_from_sigi(i_obs[sh], sig_i_out[sh])
+    isig_sh = float(np.mean(i_obs[sh] / sig_i_out[sh])) if sh.sum() >= 5 else float("nan")
+
+    b_wilson = geom["b_wilson"]
+    b_true_cryst = b_wilson - (geom["b0_nom_ref"] - geom["b0_form_ref"])
+    a0_eff, a1_eff, a2_eff = sim["a_knots_eff"]
+    c0_eff, c1_eff, c2_eff = sim["c_knots_eff"]
+
+    print(f"=== sim_reso_mtz.py v2 Summary ({elapsed*1000:.1f} ms) ===")
+    print(f"  Input MTZ         : {args.input_mtz} (cols: {col_p}{',' + col_m if col_m else ''})")
+    print(f"  Space group / Cell: {mtz_in.spacegroup.xhm()} | {[round(x, 2) for x in mtz_in.cell.parameters]}")
+    if not exp_cfg["active"]:
+        print(f"  Target d_min      : {d_min_eff:.3f} A ({args.criterion})")
+    else:
+        d_emergent = geom["d_emergent"]
+        em_note = f" | Emergent {args.criterion} limit: {d_emergent:.3f} A" if abs(d_emergent - d_min_eff) > 1e-3 or float(args.d_min) <= 0.0 else ""
+        print(f"  Target d_min      : {d_min_eff:.3f} A ({args.criterion}){em_note}")
+        clip_note = " [beam-clipped]" if exp_cfg["beam_clipped"] else ""
+        print(
+            f"  Experiment setup  : V_illum = {exp_cfg['v_illum_um3']:.1f} um^3 (L={exp_cfg['l_xtal_um']:.2f} um{clip_note}), "
+            f"beam = {exp_cfg['beam_size_um']:.1f} um, flux = {exp_cfg['flux_phs']:.2e} ph/s, exp = {exp_cfg['exposure_s']:.2f} s"
+        )
+        print(
+            f"  Optics / Bg / Err : wedge = {exp_cfg['wedge_deg']:.1f} deg (osc={exp_cfg['osc_deg']:.2f} deg, n_det_pos={exp_cfg['n_det_pos']}), "
+            f"wl = {exp_cfg['wavelength_A']:.4f} A, dist = {geom['dist_mm']:.1f} mm, water = {exp_cfg['water_um']:.1f} um, air = {exp_cfg['air_mm']:.1f} mm"
+        )
+        nc_parts = []
+        if exp_cfg["sigma_lumped"] > 0:
+            nc_parts.append(f"lumped={100*exp_cfg['sigma_lumped']:.2f}%")
+        if exp_cfg["sigma_flicker"] > 0:
+            nc_parts.append(f"flicker={100*exp_cfg['sigma_flicker']:.2f}%")
+        if exp_cfg["sigma_jitter"] > 0:
+            nc_parts.append(f"jitter={100*exp_cfg['sigma_jitter']:.2f}%")
+        if exp_cfg["sigma_vib"] > 0:
+            nc_parts.append(f"vib={100*exp_cfg['sigma_vib']:.2f}%")
+        if exp_cfg["sigma_wobble"] > 0:
+            nc_parts.append(f"wobble={100*exp_cfg['sigma_wobble']:.2f}%")
+        nc_str = f"{100*exp_cfg['sigma_noncal']:.2f}% ({', '.join(nc_parts)})" if nc_parts else "0.00%"
+        print(
+            f"  Fractional errors : calib_err (pixel-locked) = {100*exp_cfg['calib_err']:.2f}%, "
+            f"noncal_err (non-repeating) = {nc_str}, dose = {exp_cfg['dose_mgy']:.2f} MGy (+{exp_cfg['delta_b_rad']:.2f} A^2)"
+        )
+    print(f"  Input B0          : {geom['b0_nom_used']:.2f} A^2 (nanoBragg2 gauge) | {geom['b0_form_used']:.2f} A^2 (form-factor Wilson B)")
+    print(f"  Target B_Wilson   : {b_wilson:.2f} A^2 (nanoBragg2 gauge) | {b_true_cryst:.2f} A^2 (form-factor Wilson B)")
+    c_rep_mid = float(np.median(sim["c_sys_vec"]))
+    print(
+        f"  Applied Delta_B   : {geom['delta_b']:.2f} A^2 | XDS transfer: {'ideal (1.0)' if args.ideal_transfer else 'calibrated T_xds(u)'} "
+        f"| Scatter: a=({a0_eff:.2f},{a1_eff:.2f},{a2_eff:.2f}), c_sys=({c0_eff:.4f},{c1_eff:.4f},{c2_eff:.4f})"
+        + (f" [eff med={c_rep_mid:.4f}]" if exp_cfg["active"] else "")
+    )
+    print(
+        f"  Detector geometry : d_edge = {geom['d_edg']:.3f} A, d_corner = {geom['d_cor']:.3f} A, d_mtz_min = {geom['d_mtz_min']:.3f} A "
+        f"(cutoff='{args.cutoff}' -> {geom['d_cut']:.3f} A)"
+    )
+    print(f"  Reflections       : {int(v_f.sum())} valid F / {n_ref} rows (d >= d_min: {int(in_res.sum())})")
+    if np.isfinite(r_f_sh):
+        print(
+            f"  R_F (d >= d_min)  : k,B-scaled = {100*r_f_kb:.2f}% | 20-shell-scaled = {100*r_f_sh:.2f}%"
+        )
+    print(
+        f"  Shell @ d_min     : Mn(I/sd) = {isig_sh:.2f}, est CC1/2 = {cc12_sh:.3f}, "
+        f"CC(Iobs,Itrue) = {cc_true_sh:.3f}"
+    )
+    print(f"  Output MTZ        : {out_path} ({n_cols} columns)")
+
+
+def simulate_dataset(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+
+    cal_path = Path(args.cal_file) if args.cal_file else Path(__file__).with_name("nanobragg2_calibration.json")
+    if not cal_path.is_file():
+        raise FileNotFoundError(f"Calibration file not found: {cal_path}")
+    cal = json.loads(cal_path.read_text(encoding="utf-8"))
+
+    if getattr(args, "apply_xds_b", False) and not args.quiet:
+        print(
+            "WARNING: --apply-xds-b is a deprecated v1 compatibility flag and has no additional effect "
+            "(calibrated T_xds(u) is enabled by default; pass --ideal-transfer to disable it).",
+            file=sys.stderr,
+        )
+
+    inp = _load_input_mtz_data(args)
+    mtz_in = inp["mtz_in"]
+    hkls = inp["hkls"]
+    d = inp["d"]
+    s2 = inp["s2"]
+    fp0 = inp["fp0"]
+    fm0 = inp["fm0"]
+    phi_true = inp["phi_true"]
+    existing_freer = inp["existing_freer"]
+
+    m_pg, m_max, is_centric, epsilon = compute_symmetry_factors(mtz_in.spacegroup, hkls)
+    geom = _resolve_wilson_and_cutoff_geometry(
+        args, cal, mtz_in, d, s2, inp["i0_mean"], m_pg, m_max, epsilon
+    )
+
+    d_cut = geom["d_cut"]
+    keep_cut = d >= d_cut if args.cutoff == "corner" else d >= (d_cut - 1e-6)
+    hkls = hkls[keep_cut]
+    d = d[keep_cut]
+    s2 = s2[keep_cut]
+    fp0 = fp0[keep_cut]
+    fm0 = fm0[keep_cut]
+    m_pg = m_pg[keep_cut]
+    is_centric = is_centric[keep_cut]
+    epsilon = epsilon[keep_cut]
+    if phi_true is not None:
+        phi_true = phi_true[keep_cut]
+    if existing_freer is not None:
+        existing_freer = existing_freer[keep_cut]
+
+    n_ref = len(d)
+    if n_ref == 0:
+        raise ValueError(f"No reflections remain after applying d >= {d_cut:.3f} A cutoff.")
+
+    rng = np.random.default_rng(args.seed)
+    tr = _compute_transfer_and_observation_masks(
+        args, rng, d, s2, fp0, fm0, inp["has_anom_in"], m_pg, m_max, is_centric, epsilon, geom
+    )
+    sim = _simulate_intensities_and_amplitudes(
+        args, rng, cal, s2, m_pg, m_max, is_centric, epsilon, inp["has_anom_in"], geom, tr
+    )
+    freer = _resolve_freer_flags(args, rng, existing_freer, n_ref)
+    out_path, n_cols = _write_simulated_mtz(args, mtz_in, hkls, freer, phi_true, geom, tr, sim)
     elapsed = time.perf_counter() - t0
 
-    # 11. Diagnostic summary
     if not args.quiet:
-        v_f = np.isfinite(f_obs) & np.isfinite(sig_f) & (sig_f > 0.0)
-        in_res = v_f & (d >= d_min_eff)
-        # Evaluate both k,B-scaled R_F vs F_true and 20-shell-scaled R_F vs F_true
-        r_f_kb = float("nan")
-        r_f_sh = float("nan")
-        if int(in_res.sum()) > 20 and np.sum(f_true[in_res]) > 0:
-            idx_in = np.flatnonzero(in_res)
-            ord_in = idx_in[np.argsort(s2[idx_in])]
-            n_sh = min(20, max(2, len(ord_in) // 15))
-            xs, ys, ws = [], [], []
-            loc_i = np.ones(n_ref, dtype=np.float64)
-            for ch in np.array_split(ord_in, n_sh):
-                so, st = float(np.sum(i_obs[ch])), float(np.sum(i_true[ch]))
-                if so > 0 and st > 0:
-                    xs.append(float(np.mean(s2[ch])))
-                    ys.append(math.log(st / so))
-                    ws.append(len(ch))
-                    loc_i[ch] = st / so
-            if len(xs) >= 2:
-                slp, icp = np.polyfit(xs, ys, 1, w=np.sqrt(ws))
-                sc_kb = np.sqrt(np.exp(icp + slp * s2[in_res]))
-                r_f_kb = float(np.sum(np.abs(f_obs[in_res] * sc_kb - f_true[in_res])) / np.sum(f_true[in_res]))
-            r_f_sh = float(
-                np.sum(np.abs(f_obs[in_res] * np.sqrt(loc_i[in_res]) - f_true[in_res])) / np.sum(f_true[in_res])
-            )
-
-        sh = np.isfinite(i_obs) & np.isfinite(sig_i_out) & (np.abs(d - d_min_eff) <= 0.05 * d_min_eff)
-        if sh.sum() < 25:
-            idx_near = np.argsort(np.abs(np.where(np.isfinite(i_obs), d, 1e9) - d_min_eff))[: min(80, n_ref)]
-            sh = np.zeros(n_ref, dtype=bool)
-            sh[idx_near] = np.isfinite(i_obs[idx_near])
-        cc_true_sh = (
-            float(np.corrcoef(i_obs[sh], i_true[sh])[0, 1])
-            if sh.sum() >= 5 and np.std(i_true[sh]) > 0
-            else float("nan")
+        _print_simulation_summary(
+            args, mtz_in, inp["col_p"], inp["col_m"], d, s2, geom, tr, sim, out_path, n_cols, elapsed
         )
-        cc12_sh = compute_cc12_from_sigi(i_obs[sh], sig_i_out[sh])
-        isig_sh = float(np.mean(i_obs[sh] / sig_i_out[sh])) if sh.sum() >= 5 else float("nan")
-
-        b_true_cryst = b_wilson - (b0_nom_ref - b0_form_ref)
-        print(f"=== sim_reso_mtz.py v2 Summary ({elapsed*1000:.1f} ms) ===")
-        print(f"  Input MTZ         : {args.input_mtz} (cols: {col_p}{',' + col_m if col_m else ''})")
-        print(f"  Space group / Cell: {mtz_in.spacegroup.xhm()} | {[round(x, 2) for x in mtz_in.cell.parameters]}")
-        if not exp_cfg["active"]:
-            print(f"  Target d_min      : {d_min_eff:.3f} A ({args.criterion})")
-        else:
-            em_note = f" | Emergent {args.criterion} limit: {d_emergent:.3f} A" if abs(d_emergent - d_min_eff) > 1e-3 or float(args.d_min) <= 0.0 else ""
-            print(f"  Target d_min      : {d_min_eff:.3f} A ({args.criterion}){em_note}")
-            clip_note = " [beam-clipped]" if exp_cfg["beam_clipped"] else ""
-            print(
-                f"  Experiment setup  : V_illum = {exp_cfg['v_illum_um3']:.1f} um^3 (L={exp_cfg['l_xtal_um']:.2f} um{clip_note}), "
-                f"beam = {exp_cfg['beam_size_um']:.1f} um, flux = {exp_cfg['flux_phs']:.2e} ph/s, exp = {exp_cfg['exposure_s']:.2f} s"
-            )
-            print(
-                f"  Optics / Bg / Err : wedge = {exp_cfg['wedge_deg']:.1f} deg (osc={exp_cfg['osc_deg']:.2f} deg, n_det_pos={exp_cfg['n_det_pos']}), "
-                f"wl = {exp_cfg['wavelength_A']:.4f} A, dist = {dist_mm:.1f} mm, water = {exp_cfg['water_um']:.1f} um, air = {exp_cfg['air_mm']:.1f} mm"
-            )
-            nc_parts = []
-            if exp_cfg["sigma_lumped"] > 0:
-                nc_parts.append(f"lumped={100*exp_cfg['sigma_lumped']:.2f}%")
-            if exp_cfg["sigma_flicker"] > 0:
-                nc_parts.append(f"flicker={100*exp_cfg['sigma_flicker']:.2f}%")
-            if exp_cfg["sigma_jitter"] > 0:
-                nc_parts.append(f"jitter={100*exp_cfg['sigma_jitter']:.2f}%")
-            if exp_cfg["sigma_vib"] > 0:
-                nc_parts.append(f"vib={100*exp_cfg['sigma_vib']:.2f}%")
-            if exp_cfg["sigma_wobble"] > 0:
-                nc_parts.append(f"wobble={100*exp_cfg['sigma_wobble']:.2f}%")
-            nc_str = f"{100*exp_cfg['sigma_noncal']:.2f}% ({', '.join(nc_parts)})" if nc_parts else "0.00%"
-            print(
-                f"  Fractional errors : calib_err (pixel-locked) = {100*exp_cfg['calib_err']:.2f}%, "
-                f"noncal_err (non-repeating) = {nc_str}, dose = {exp_cfg['dose_mgy']:.2f} MGy (+{exp_cfg['delta_b_rad']:.2f} A^2)"
-            )
-        print(f"  Input B0          : {b0_nom_used:.2f} A^2 (nanoBragg2 gauge) | {b0_form_used:.2f} A^2 (form-factor Wilson B)")
-        print(f"  Target B_Wilson   : {b_wilson:.2f} A^2 (nanoBragg2 gauge) | {b_true_cryst:.2f} A^2 (form-factor Wilson B)")
-        c_rep_mid = float(np.median(c_sys_vec))
-        print(
-            f"  Applied Delta_B   : {delta_b:.2f} A^2 | XDS transfer: {'ideal (1.0)' if args.ideal_transfer else 'calibrated T_xds(u)'} "
-            f"| Scatter: a=({a0_eff:.2f},{a1_eff:.2f},{a2_eff:.2f}), c_sys=({c0_eff:.4f},{c1_eff:.4f},{c2_eff:.4f})"
-            + (f" [eff med={c_rep_mid:.4f}]" if exp_cfg["active"] else "")
-        )
-        print(
-            f"  Detector geometry : d_edge = {d_edg:.3f} A, d_corner = {d_cor:.3f} A, d_mtz_min = {d_mtz_min:.3f} A "
-            f"(cutoff='{args.cutoff}' -> {d_cut:.3f} A)"
-        )
-        print(f"  Reflections       : {int(v_f.sum())} valid F / {n_ref} rows (d >= d_min: {int(in_res.sum())})")
-        if np.isfinite(r_f_sh):
-            print(
-                f"  R_F (d >= d_min)  : k,B-scaled = {100*r_f_kb:.2f}% | 20-shell-scaled = {100*r_f_sh:.2f}%"
-            )
-        print(
-            f"  Shell @ d_min     : Mn(I/sd) = {isig_sh:.2f}, est CC1/2 = {cc12_sh:.3f}, "
-            f"CC(Iobs,Itrue) = {cc_true_sh:.3f}"
-        )
-        print(f"  Output MTZ        : {out_path} ({len(mtz_out.columns)} columns)")
-
     return 0
 
 
@@ -2429,7 +2686,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.deduce:
-        from deduce_mtz_params import deduce_dataset_parameters, format_deduction_report
+        from deduce_mtz_params import (
+            deduce_dataset_parameters,
+            format_deduction_report,
+            sanitize_json_numbers,
+        )
 
         res = deduce_dataset_parameters(
             input_path=args.input_mtz,
@@ -2447,7 +2708,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.deduce_json:
             out_p = Path(args.deduce_json)
             out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+            out_p.write_text(
+                json.dumps(sanitize_json_numbers(res), indent=2, allow_nan=False),
+                encoding="utf-8",
+            )
         if not args.quiet:
             print(format_deduction_report(res))
         return 0

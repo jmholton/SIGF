@@ -13,6 +13,7 @@ venv/
 # Temporary / test reflection outputs
 *.tmp.mtz
 *_test*.mtz
+1aho_recal_sigf.mtz
 simval_out
 simval_r2/
 

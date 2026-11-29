@@ -8,9 +8,14 @@ class build_py(_build_py):
 
     def run(self) -> None:
         super().run()
+        here = os.path.dirname(os.path.abspath(__file__))
         cal_name = "nanobragg2_calibration.json"
-        if os.path.isfile(cal_name):
-            self.copy_file(cal_name, os.path.join(self.build_lib, cal_name))
+        cal_src = os.path.join(here, cal_name)
+        if not os.path.isfile(cal_src):
+            raise FileNotFoundError(
+                f"Required calibration data file missing from source tree: {cal_src}"
+            )
+        self.copy_file(cal_src, os.path.join(self.build_lib, cal_name))
 
 
 setup(cmdclass={"build_py": build_py})

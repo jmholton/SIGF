@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-deduce_mtz_params.py — Inverse forensic & physical parameter deduction from diffraction MTZ / SF-mmCIF files.
+deduce_mtz_params.py — Inverse forensic & physical parameter deduction from diffraction MTZ / SF-mmCIF files (v2.4.5).
 
 Given a merged crystallographic reflection file containing (H, K, L, F, SIGF) [and optionally
 IMEAN, SIGIMEAN, F+/F-, I+/I-, ISYM, or a reference FC / PDB model], this module inverts the
@@ -64,6 +64,7 @@ import numpy as np
 
 from sim_reso_mtz import (
     NB2_REF,
+    __version__ as _SIM_VERSION,
     _F_AIR_GRID,
     _F_WATER_GRID,
     _STOL_GRID,
@@ -76,6 +77,27 @@ from sim_reso_mtz import (
     interpolate_calibration_by_dedge,
     nonbragg_incoherent_f2,
 )
+
+__version__ = "2.4.5"
+
+
+def sanitize_json_numbers(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN, +-Inf) with None and convert numpy scalars
+    to Python primitives so json.dumps(..., allow_nan=False) always emits strict RFC-8259 JSON."""
+    if isinstance(obj, dict):
+        return {str(k): sanitize_json_numbers(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_json_numbers(v) for v in obj]
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, np.ndarray):
+        return sanitize_json_numbers(obj.tolist())
+    return obj
 
 
 # Universal folded-protein + explicit-solvent radial Debye-Babinet modulation D_prot(s)
@@ -2741,7 +2763,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json:
         out_p = Path(args.json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        out_p.write_text(
+            json.dumps(sanitize_json_numbers(res), indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
     if not args.quiet:
         print(format_deduction_report(res))
     return 0

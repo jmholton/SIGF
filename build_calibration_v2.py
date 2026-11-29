@@ -36,7 +36,16 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import sim_reso_mtz as sm
 
-DEFAULT_NB2 = Path(os.environ.get("NANOBRAGG2_DIR", "/home/jamesh/projects/resolution/challenge/1aho_Bfac/nanoBragg2"))
+DEFAULT_B0_FORM = 5.758475
+DEFAULT_B0_NOMINAL = 18.2
+DEFAULT_MAX_TRAIN_SEED = 5
+_LEGACY_NB2 = Path("/home/jamesh/projects/resolution/challenge/1aho_Bfac/nanoBragg2")
+DEFAULT_NB2 = Path(
+    os.environ.get(
+        "NANOBRAGG2_DIR",
+        str(HERE if (HERE / "FrightB0.mtz").is_file() else _LEGACY_NB2),
+    )
+)
 
 U_T_KNOTS = [
     0.0, 0.16, 0.26, 0.35, 0.44, 0.52, 0.60, 0.67, 0.74,
@@ -55,14 +64,6 @@ def hkl_key(h):
     return (h[:, 0] * 600 + h[:, 1]) * 600 + h[:, 2]
 
 
-def hat_weights_3(u_arr, knots=U_SC_KNOTS):
-    u0, u1, u2 = knots
-    w0 = np.where(u_arr <= u0, 1.0, np.where(u_arr < u1, (u1 - u_arr) / (u1 - u0), 0.0))
-    w2 = np.where(u_arr >= u2, 1.0, np.where(u_arr > u1, (u_arr - u1) / (u2 - u1), 0.0))
-    w1 = np.maximum(0.0, 1.0 - w0 - w2)
-    return w0, w1, w2
-
-
 def nl_ramp(u_arr, bw, dnl):
     al = float(np.clip((bw - 24.0) / 5.0, 0.0, 1.0))
     u_lo = (1.0 - al) * 0.44 + al * 0.56
@@ -72,8 +73,11 @@ def nl_ramp(u_arr, bw, dnl):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Rebuild nanobragg2_calibration.json from training seeds .01-.05.")
-    ap.add_argument("--nb2-dir", type=Path, default=DEFAULT_NB2, help="Directory containing FrightB0.mtz, reso_summary_10x.txt, and proc*/FreeRed.mtz.")
+    ap.add_argument("--nb2-dir", type=Path, default=DEFAULT_NB2, help="Directory containing FrightB0.mtz, reso_summary_10x.txt, and proc*/FreeRed.mtz (or set NANOBRAGG2_DIR).")
     ap.add_argument("-o", "--out", type=Path, default=HERE / "nanobragg2_calibration.json", help="Output calibration JSON path.")
+    ap.add_argument("--b0-form", type=float, default=DEFAULT_B0_FORM, help="Intrinsic crystallographic form-factor Wilson B0 of reference FrightB0.mtz (default: 5.758475).")
+    ap.add_argument("--b0-nominal", type=float, default=DEFAULT_B0_NOMINAL, help="Nominal nanoBragg2-gauge B_Wilson baseline of reference FrightB0.mtz (default: 18.2).")
+    ap.add_argument("--max-train-seed", type=int, default=DEFAULT_MAX_TRAIN_SEED, help="Highest seed index included in training split (default: 5 -> .01-.05).")
     args = ap.parse_args(argv)
     NB2 = args.nb2_dir
     if not (NB2 / "FrightB0.mtz").is_file():
@@ -91,7 +95,7 @@ def main(argv=None):
     i0_all = f0_all ** 2
     m_pg0, m_max, is_cen0, eps0 = sm.compute_symmetry_factors(b0.spacegroup, hk0)
 
-    k0_ref, b0_form_ref, _ = sm.estimate_f0_wilson_scale(s2_0, i0_all, eps0, 5.758475, 18.2)
+    k0_ref, b0_form_ref, _ = sm.estimate_f0_wilson_scale(s2_0, i0_all, eps0, args.b0_form, args.b0_nominal)
     f_p2_0 = float(sm.f_prot_sq(np.array(0.0)))
     print(f"Reference FrightB0: K0_ref={k0_ref:.2f}, B0_form={b0_form_ref:.5f}")
 
@@ -109,8 +113,8 @@ def main(argv=None):
             if len(w) < 22:
                 continue
             base, seed_str = w[0].split(".")
-            if int(seed_str) > 5:
-                continue  # Strictly hold out seeds .06-.10 for out-of-sample evaluation
+            if int(seed_str) > args.max_train_seed:
+                continue  # Strictly hold out higher seeds for out-of-sample evaluation
             vals = (
                 w[0],
                 float(w[1]),
@@ -132,7 +136,7 @@ def main(argv=None):
     cal_rows = []
     for idx_b, (base, rlist) in enumerate(sorted(rs_by_base.items(), key=lambda kv: kv[1][0][1])):
         Bw = rlist[0][1]
-        ex_b = Bw - 18.2
+        ex_b = Bw - args.b0_nominal
         d_cc12 = float(np.nanmean([x[2] for x in rlist]))
         d_is15 = float(np.nanmean([x[3] for x in rlist]))
         d_is20 = float(np.nanmean([x[4] for x in rlist]))
@@ -488,7 +492,7 @@ def main(argv=None):
         det_tot = sit * stdet * fnl
         u_det = ((det_tot - sit) * sdof) / np.maximum(den_u, 1e-12)
 
-        w0, w1, w2 = hat_weights_3(su, U_SC_KNOTS)
+        w0, w1, w2 = sm.hat_weights_3(su, U_SC_KNOTS)
         wa = (ssish / den_u) ** 2
         wc = ((sit / den_u) ** 2) * sfdof
         ramp_wbg = np.clip((0.85 - su) / 0.15, 0.0, 1.0)
@@ -632,7 +636,7 @@ def main(argv=None):
                     * np.sqrt(sbg_c ** 2 + math.exp(ps[3]) * ix_c + (math.exp(ps[4]) * ix_c) ** 2)
                     * np.exp(eta_c)
                 )
-                wk0c, wk1c, wk2c = hat_weights_3(uv, U_SC_KNOTS)
+                wk0c, wk1c, wk2c = sm.hat_weights_3(uv, U_SC_KNOTS)
                 ast_c = np.sqrt(wk0c * (a0_b ** 2) + wk1c * (a1_b ** 2) + wk2c * (a2_b ** 2))
                 csy_c = np.sqrt(wk0c * (c0_b ** 2) + wk1c * (c1_b ** 2) + wk2c * (c2_b ** 2))
                 swbg_c = cwbg_b * (iw_c * tv_c) * np.clip((0.85 - uv) / 0.15, 0.0, 1.0)
@@ -822,7 +826,7 @@ def main(argv=None):
         "heldout_seeds": ["06", "07", "08", "09", "10"],
         "K0_ref_1aho": k0_ref,
         "B0_form_1aho": b0_form_ref,
-        "B0_nominal_1aho": 18.2,
+        "B0_nominal_1aho": args.b0_nominal,
         "u_t_knots": U_T_KNOTS,
         "u_p_knots": U_P_KNOTS,
         "u_bg_knots": U_BG_KNOTS,
