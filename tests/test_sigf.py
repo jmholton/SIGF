@@ -51,6 +51,10 @@ def _md5_bytes(path: Path) -> str:
     return hashlib.md5(path.read_bytes()).hexdigest()
 
 
+def _md5_lf_normalized(path: Path) -> str:
+    return hashlib.md5(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def _make_synthetic_f0_mtz(
     out_path: Path,
     sg_name: str = "P 21 21 21",
@@ -153,7 +157,7 @@ class TestSIGFMaturitySuite(unittest.TestCase):
 
         cal_path = REPO_ROOT / "nanobragg2_calibration.json"
         self.assertTrue(cal_path.is_file())
-        self.assertEqual(_md5_bytes(cal_path), "31a37527b9f5cadada66534b7654bfbd")
+        self.assertEqual(_md5_lf_normalized(cal_path), "31a37527b9f5cadada66534b7654bfbd")
         cal = _strict_json_loads(cal_path.read_text(encoding="utf-8"))
         self.assertEqual(len(cal["rows"]), 115)
 
@@ -214,7 +218,7 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         self.assertEqual(proc_b.returncode, 0, msg=f"build_py from sdist failed:\n{proc_b.stderr}")
         built_cal = build_lib / "nanobragg2_calibration.json"
         self.assertTrue(built_cal.is_file(), "build_py from unpacked sdist did not copy calibration JSON")
-        self.assertEqual(_md5_bytes(built_cal), "31a37527b9f5cadada66534b7654bfbd")
+        self.assertEqual(_md5_lf_normalized(built_cal), "31a37527b9f5cadada66534b7654bfbd")
 
         # Run CLI from isolated build_lib outside git repo without --cal-file
         out_iso = self.tmpdir / "iso_sim.mtz"
