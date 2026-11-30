@@ -17,7 +17,6 @@ import importlib.util
 import inspect
 import json
 import os
-import platform
 import re
 import shlex
 import subprocess
@@ -144,6 +143,11 @@ class TestSIGFMaturitySuite(unittest.TestCase):
             cls.tmpdir / "f0_1aho_merged.mtz", d_min=1.05, anomalous=False, with_phi=True
         )
         cls.fright_mtz = _gunzip_to(FIXTURES_DIR / "FrightB0.mtz.gz", cls.tmpdir / "FrightB0.mtz")
+        cls.v22_script = _gunzip_to(FIXTURES_DIR / "sim_reso_mtz_v2_2.py.gz", cls.tmpdir / "sim_reso_mtz_v2_2.py")
+        # Copy calibration JSON next to extracted v2.2 script in tmpdir so v2.2 finds it automatically
+        (cls.tmpdir / "nanobragg2_calibration.json").write_bytes(
+            (REPO_ROOT / "nanobragg2_calibration.json").read_bytes()
+        )
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -275,30 +279,35 @@ class TestSIGFMaturitySuite(unittest.TestCase):
     # ------------------------------------------------------------------
     # 2. Default Forward Determinism & Frozen v2.2 Parity on FrightB0.mtz
     # ------------------------------------------------------------------
-    def test_v22_frightb0_golden_parity(self) -> None:
-        """Always-on CI parity check against frozen sim_reso_mtz_v2_2.py outputs on FrightB0.mtz."""
+    def test_v22_frightb0_parity(self) -> None:
+        """Always-on CI parity check: runs frozen sim_reso_mtz_v2_2.py head-to-head on FrightB0.mtz
+        (exact byte-for-byte MD5 equality on every OS/Python) AND verifies golden column values."""
+        self.assertEqual(_md5_lf_normalized(self.v22_script), "79ce20d671d5f50f67d1f73cdffe45c9")
         gold = _strict_json_loads((FIXTURES_DIR / "v22_frightb0_golden.json").read_text(encoding="utf-8"))
         self.assertEqual(_md5_bytes(self.fright_mtz), gold["frightb0_md5"])
 
-        is_linux_x86_64 = sys.platform == "linux" and platform.machine().lower() in ("x86_64", "amd64")
-
         for idx, case in enumerate(gold["cases"]):
             extra = case["args"]
-            out_p = self.tmpdir / f"gold_v246_{idx}.mtz"
+            p_old = self.tmpdir / f"v22_ref_{idx}.mtz"
+            out_p = self.tmpdir / f"v246_cur_{idx}.mtz"
+            subprocess.run(
+                [sys.executable, str(self.v22_script), str(self.fright_mtz), *extra, "-o", str(p_old), "--quiet"],
+                check=True,
+            )
             self.assertEqual(sm.main([str(self.fright_mtz), *extra, "-o", str(out_p), "--quiet"]), 0)
+
+            # Same-interpreter byte-for-byte MD5 equality across all OSes, CPUs, and Python/NumPy/Gemmi versions
+            self.assertEqual(
+                _md5_bytes(p_old),
+                _md5_bytes(out_p),
+                f"Byte-for-byte MD5 regression vs frozen v2.2 on FrightB0.mtz case {extra}",
+            )
 
             # Repeatability check on case 0
             if idx == 0:
-                out_rep = self.tmpdir / "gold_v246_0_rep.mtz"
+                out_rep = self.tmpdir / "v246_cur_0_rep.mtz"
                 self.assertEqual(sm.main([str(self.fright_mtz), *extra, "-o", str(out_rep), "--quiet"]), 0)
                 self.assertEqual(_md5_bytes(out_p), _md5_bytes(out_rep))
-
-            if is_linux_x86_64:
-                self.assertEqual(
-                    _md5_bytes(out_p),
-                    case["linux_x86_64_md5"],
-                    f"Byte-for-byte MD5 mismatch vs frozen v2.2 on Linux x86_64 for case {extra}",
-                )
 
             mtz = gemmi.read_mtz_file(str(out_p))
             self.assertEqual(mtz.nreflections, case["nreflections"], f"Row count mismatch on {extra}")
@@ -329,30 +338,6 @@ class TestSIGFMaturitySuite(unittest.TestCase):
                             delta=max(1e-5, 1e-6 * abs(float(exp_v))),
                             msg=f"Row {r_i} col {c.label} drift on {extra}",
                         )
-
-    def test_v22_live_script_parity(self) -> None:
-        """Direct head-to-head execution against sim_reso_mtz_v2_2.py when present (explicitly skips if absent)."""
-        env_v22 = os.environ.get("SIGF_V22_PATH")
-        v22_path = Path(env_v22) if env_v22 else (REPO_ROOT / "sim_reso_mtz_v2_2.py")
-        if not v22_path.is_file():
-            self.skipTest(
-                "sim_reso_mtz_v2_2.py not present alongside checkout (v2.2 golden parity verified by test_v22_frightb0_golden_parity)"
-            )
-        gold = _strict_json_loads((FIXTURES_DIR / "v22_frightb0_golden.json").read_text(encoding="utf-8"))
-        for idx, case in enumerate(gold["cases"]):
-            extra = case["args"]
-            p_old = self.tmpdir / f"live_v22_{idx}.mtz"
-            p_new = self.tmpdir / f"live_v246_{idx}.mtz"
-            subprocess.run(
-                [sys.executable, str(v22_path), str(self.fright_mtz), *extra, "-o", str(p_old), "--quiet"],
-                check=True,
-            )
-            self.assertEqual(sm.main([str(self.fright_mtz), *extra, "-o", str(p_new), "--quiet"]), 0)
-            self.assertEqual(
-                _md5_bytes(p_old),
-                _md5_bytes(p_new),
-                f"Live byte-level regression vs frozen v2.2 on case {extra}",
-            )
 
     # ------------------------------------------------------------------
     # 3. 17 Nov Code-Review Regression Fixes
