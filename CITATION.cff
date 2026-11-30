@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use SIGF in your research, please cite this software release."
+type: software
+title: "SIGF: Bi-Directional Macromolecular Diffraction (F, SIGF) Simulator and Blind Experimental Parameter Solver"
+version: "2.4.6"
+date-released: "2026-11-29"
+license: MIT
+repository-code: "https://github.com/jmholton/SIGF"
+url: "https://github.com/jmholton/SIGF"
+authors:
+  - family-names: Holton
+    given-names: James M.
+    email: JMHolton@lbl.gov
+    affiliation: "Lawrence Berkeley National Laboratory / Advanced Light Source"
+keywords:
+  - crystallography
+  - X-ray diffraction
+  - SIGF
+  - MTZ
+  - mmCIF
+  - nanoBragg
+  - French-Wilson
+  - resolution

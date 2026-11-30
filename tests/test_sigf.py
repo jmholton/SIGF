@@ -1,36 +1,39 @@
 #!/usr/bin/env python3
 """
-Regression, packaging, JSON-validity, and inverse-forensics test suite for SIGF.
+Regression, v2.2 golden-parity, packaging, JSON-validity, and real-PDB forensics suite for SIGF.
 
-Runs offline in <5 s under either `pytest -v` or `python -m unittest discover -s tests -v`
-(including `/programs/ccp4-9/bin/ccp4-python` with zero third-party test dependencies).
-When `sim_reso_mtz_v2_2.py`, `FrightB0.mtz`, or `1aho_recal_sigf.mtz` are present locally,
-additional bit-for-bit parity and experimental checks execute automatically.
+Runs offline in ~10-25 s under either `pytest -v` or `python -m unittest discover -s tests -v`
+(including `/programs/ccp4-9/bin/ccp4-python` with zero third-party test dependencies) using
+bundled compressed fixtures in `tests/fixtures/` (`FrightB0.mtz.gz`, `v22_frightb0_golden.json`,
+`1AHO-sf.cif.gz`, `101M-sf.cif.gz`, `2V6F-sf.cif.gz`, and `1aho_recal_sigf.mtz.gz`).
+Set `SIGF_LIVE_RCSB=1` to additionally fetch and test large multi-MB RCSB SF-mmCIF entries.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import importlib.util
 import inspect
 import json
-import math
 import os
+import platform
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Tuple
 
 import gemmi
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -55,6 +58,11 @@ def _md5_lf_normalized(path: Path) -> str:
     return hashlib.md5(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
+def _gunzip_to(gz_path: Path, dst_path: Path) -> Path:
+    dst_path.write_bytes(gzip.decompress(gz_path.read_bytes()))
+    return dst_path
+
+
 def _make_synthetic_f0_mtz(
     out_path: Path,
     sg_name: str = "P 21 21 21",
@@ -67,7 +75,7 @@ def _make_synthetic_f0_mtz(
     b_iso: float = 6.0,
     seed: int = 12345,
 ) -> Path:
-    """Create a realistic synthetic Wilson-distributed ground-truth F0 MTZ in memory and write to out_path."""
+    """Create a realistic synthetic Wilson-distributed ground-truth F0 MTZ and write to out_path."""
     sg = gemmi.find_spacegroup_by_name(sg_name)
     cell = gemmi.UnitCell(*cell_pars)
     asu_hkls, d, err = dm.build_theoretical_asu_lattice(cell, sg, d_min, d_max_limit=35.0)
@@ -84,7 +92,6 @@ def _make_synthetic_f0_mtz(
 
     rng = np.random.default_rng(seed)
     sigma_w = 2400.0 * eps * (sm.f_prot_sq(s2) / float(sm.f_prot_sq(np.array(0.0)))) * np.exp(-2.0 * b_iso * s2)
-    # Draw exact centric (half-normal F) and acentric (Rayleigh F) ground-truth amplitudes
     z1 = rng.normal(0.0, 1.0, size=n_ref)
     z2 = rng.normal(0.0, 1.0, size=n_ref)
     i_base = np.where(is_cen, sigma_w * (z1 * z1), 0.5 * sigma_w * (z1 * z1 + z2 * z2))
@@ -136,13 +143,14 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         cls.f0_merged = _make_synthetic_f0_mtz(
             cls.tmpdir / "f0_1aho_merged.mtz", d_min=1.05, anomalous=False, with_phi=True
         )
+        cls.fright_mtz = _gunzip_to(FIXTURES_DIR / "FrightB0.mtz.gz", cls.tmpdir / "FrightB0.mtz")
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmpdir_obj.cleanup()
 
     # ------------------------------------------------------------------
-    # 1. Version Consistency, Calibration Integrity, & sdist Packaging
+    # 1. Version Sync, Source Hygiene, Calibration Integrity, & sdist Packaging
     # ------------------------------------------------------------------
     def test_version_consistency_and_calibration_integrity(self) -> None:
         pyproj_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -154,6 +162,25 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         self.assertEqual(dm.__version__, ver)
         self.assertIn(f"(v{ver})", sm.__doc__ or "")
         self.assertIn(f"(v{ver})", dm.__doc__ or "")
+
+        cit_path = REPO_ROOT / "CITATION.cff"
+        self.assertTrue(cit_path.is_file(), "CITATION.cff must exist at repository root")
+        cit_txt = cit_path.read_text(encoding="utf-8")
+        m_cit = re.search(r'^version:\s*"([^"]+)"', cit_txt, re.MULTILINE)
+        self.assertIsNotNone(m_cit, "Could not find version in CITATION.cff")
+        self.assertEqual(m_cit.group(1), ver)  # type: ignore[union-attr]
+
+        # Ensure no hardcoded personal /home/... paths exist in any tracked Python source file
+        forbidden_prefix = "/" + "home/" + "jamesh"
+        for py_rel in (
+            "setup.py",
+            "sim_reso_mtz.py",
+            "deduce_mtz_params.py",
+            "build_calibration_v2.py",
+            "tests/test_sigf.py",
+        ):
+            src_txt = (REPO_ROOT / py_rel).read_text(encoding="utf-8")
+            self.assertNotIn(forbidden_prefix, src_txt, f"Hardcoded user path found in {py_rel}")
 
         cal_path = REPO_ROOT / "nanobragg2_calibration.json"
         self.assertTrue(cal_path.is_file())
@@ -246,55 +273,86 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         _strict_json_loads(json_iso.read_text(encoding="utf-8"))
 
     # ------------------------------------------------------------------
-    # 2. Default Forward Simulator Determinism & Frozen v2.2 Parity
+    # 2. Default Forward Determinism & Frozen v2.2 Parity on FrightB0.mtz
     # ------------------------------------------------------------------
-    def test_default_simulation_determinism_and_v22_parity(self) -> None:
-        out_a = self.tmpdir / "det_a.mtz"
-        out_b = self.tmpdir / "det_b.mtz"
-        self.assertEqual(sm.main([str(self.f0_anom), "2.0", "--seed", "7", "-o", str(out_a), "--quiet"]), 0)
-        self.assertEqual(sm.main([str(self.f0_anom), "2.0", "--seed", "7", "-o", str(out_b), "--quiet"]), 0)
-        self.assertEqual(_md5_bytes(out_a), _md5_bytes(out_b))
+    def test_v22_frightb0_golden_parity(self) -> None:
+        """Always-on CI parity check against frozen sim_reso_mtz_v2_2.py outputs on FrightB0.mtz."""
+        gold = _strict_json_loads((FIXTURES_DIR / "v22_frightb0_golden.json").read_text(encoding="utf-8"))
+        self.assertEqual(_md5_bytes(self.fright_mtz), gold["frightb0_md5"])
 
-        mtz = gemmi.read_mtz_file(str(out_a))
-        self.assertEqual(len(mtz.columns), 19)
-        arr = np.array(mtz, copy=False)
-        d = np.asarray(mtz.make_d_array(), dtype=np.float64)
-        im = arr[:, mtz.column_with_label("IMEAN").idx]
-        sim = arr[:, mtz.column_with_label("SIGIMEAN").idx]
-        sh = np.isfinite(im) & np.isfinite(sim) & (np.abs(d - 2.0) <= 0.12)
-        cc12_2a = sm.compute_cc12_from_sigi(im[sh].astype(np.float64), sim[sh].astype(np.float64))
-        self.assertTrue(0.12 <= cc12_2a <= 0.55, f"Unexpected CC1/2 at target d_min=2.0A: {cc12_2a}")
+        is_linux_x86_64 = sys.platform == "linux" and platform.machine().lower() in ("x86_64", "amd64")
 
-        # Optional frozen v2.2 byte-for-byte parity when sim_reso_mtz_v2_2.py is present locally
-        v22_path = REPO_ROOT / "sim_reso_mtz_v2_2.py"
-        if v22_path.is_file():
-            fright_candidates = [
-                REPO_ROOT.parent / "nanoBragg2" / "FrightB0.mtz",
-                Path("/home/jamesh/projects/resolution/challenge/1aho_Bfac/nanoBragg2/FrightB0.mtz"),
-                self.f0_anom,
-            ]
-            ref_in = next((p for p in fright_candidates if p.is_file()), self.f0_anom)
-            cases = [
-                ["1.2", "--seed", "1"],
-                ["2.0", "--seed", "3"],
-                ["3.2", "--seed", "5"],
-                ["2.4", "--criterion", "isig2.0", "--seed", "2"],
-                ["1.9", "--ideal-transfer", "--no-corner-drop", "--seed", "4"],
-                ["2.2", "--keep-true", "--seed", "6"],
-            ]
-            for idx, extra in enumerate(cases):
-                p_old = self.tmpdir / f"v22_{idx}.mtz"
-                p_new = self.tmpdir / f"v245_{idx}.mtz"
-                subprocess.run(
-                    [sys.executable, str(v22_path), str(ref_in), *extra, "-o", str(p_old), "--quiet"],
-                    check=True,
-                )
-                self.assertEqual(sm.main([str(ref_in), *extra, "-o", str(p_new), "--quiet"]), 0)
+        for idx, case in enumerate(gold["cases"]):
+            extra = case["args"]
+            out_p = self.tmpdir / f"gold_v246_{idx}.mtz"
+            self.assertEqual(sm.main([str(self.fright_mtz), *extra, "-o", str(out_p), "--quiet"]), 0)
+
+            # Repeatability check on case 0
+            if idx == 0:
+                out_rep = self.tmpdir / "gold_v246_0_rep.mtz"
+                self.assertEqual(sm.main([str(self.fright_mtz), *extra, "-o", str(out_rep), "--quiet"]), 0)
+                self.assertEqual(_md5_bytes(out_p), _md5_bytes(out_rep))
+
+            if is_linux_x86_64:
                 self.assertEqual(
-                    _md5_bytes(p_old),
-                    _md5_bytes(p_new),
-                    f"Byte-level regression vs frozen v2.2 on case {extra}",
+                    _md5_bytes(out_p),
+                    case["linux_x86_64_md5"],
+                    f"Byte-for-byte MD5 mismatch vs frozen v2.2 on Linux x86_64 for case {extra}",
                 )
+
+            mtz = gemmi.read_mtz_file(str(out_p))
+            self.assertEqual(mtz.nreflections, case["nreflections"], f"Row count mismatch on {extra}")
+            arr = np.array(mtz, copy=False)
+            self.assertEqual([c.label for c in mtz.columns], list(case["columns"].keys()))
+            for c in mtz.columns:
+                exp_c = case["columns"][c.label]
+                v = arr[:, c.idx]
+                fin = np.isfinite(v)
+                self.assertEqual(int(np.sum(fin)), exp_c["n_finite"], f"NaN-mask mismatch in {c.label} on {extra}")
+                s_val = float(np.sum(v[fin], dtype=np.float64))
+                if c.label in ("H", "K", "L", "FreeR_flag", "ISYM"):
+                    self.assertEqual(s_val, exp_c["sum"], f"Exact integer column mismatch in {c.label} on {extra}")
+                else:
+                    tol = max(1e-4, 1e-6 * abs(exp_c["sum"]))
+                    self.assertAlmostEqual(
+                        s_val, exp_c["sum"], delta=tol, msg=f"Column sum drift in {c.label} on {extra}"
+                    )
+                for r_i, exp_v in enumerate(exp_c["head5"]):
+                    got_v = v[r_i]
+                    if exp_v is None:
+                        self.assertFalse(np.isfinite(got_v), f"Expected NaN at row {r_i} col {c.label} on {extra}")
+                    else:
+                        self.assertTrue(np.isfinite(got_v), f"Unexpected NaN at row {r_i} col {c.label} on {extra}")
+                        self.assertAlmostEqual(
+                            float(got_v),
+                            float(exp_v),
+                            delta=max(1e-5, 1e-6 * abs(float(exp_v))),
+                            msg=f"Row {r_i} col {c.label} drift on {extra}",
+                        )
+
+    def test_v22_live_script_parity(self) -> None:
+        """Direct head-to-head execution against sim_reso_mtz_v2_2.py when present (explicitly skips if absent)."""
+        env_v22 = os.environ.get("SIGF_V22_PATH")
+        v22_path = Path(env_v22) if env_v22 else (REPO_ROOT / "sim_reso_mtz_v2_2.py")
+        if not v22_path.is_file():
+            self.skipTest(
+                "sim_reso_mtz_v2_2.py not present alongside checkout (v2.2 golden parity verified by test_v22_frightb0_golden_parity)"
+            )
+        gold = _strict_json_loads((FIXTURES_DIR / "v22_frightb0_golden.json").read_text(encoding="utf-8"))
+        for idx, case in enumerate(gold["cases"]):
+            extra = case["args"]
+            p_old = self.tmpdir / f"live_v22_{idx}.mtz"
+            p_new = self.tmpdir / f"live_v246_{idx}.mtz"
+            subprocess.run(
+                [sys.executable, str(v22_path), str(self.fright_mtz), *extra, "-o", str(p_old), "--quiet"],
+                check=True,
+            )
+            self.assertEqual(sm.main([str(self.fright_mtz), *extra, "-o", str(p_new), "--quiet"]), 0)
+            self.assertEqual(
+                _md5_bytes(p_old),
+                _md5_bytes(p_new),
+                f"Live byte-level regression vs frozen v2.2 on case {extra}",
+            )
 
     # ------------------------------------------------------------------
     # 3. 17 Nov Code-Review Regression Fixes
@@ -408,7 +466,6 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         # (e) Input column auto-detection prefers noiseless F0 over observed F/Fplus, and fills single-mate NaNs
         mtz_mix = gemmi.read_mtz_file(str(self.f0_anom))
         arr_mix = np.array(mtz_mix, copy=True)
-        # Set one mate to NaN on 15 reflections to verify single-mate retention
         arr_mix[:15, 4] = np.nan
         mtz_mix.add_column("F", "F", dataset_id=1)
         mtz_mix.add_column("SIGF", "Q", dataset_id=1)
@@ -433,11 +490,15 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         out_pfr1 = self.tmpdir / "pfr_s1.mtz"
         out_pfr2 = self.tmpdir / "pfr_s2.mtz"
         self.assertEqual(
-            sm.main([str(f0_pfr), "2.0", "--cutoff", "input", "--seed", "1", "--freer-seed", "99", "-o", str(out_pfr1), "--quiet"]),
+            sm.main(
+                [str(f0_pfr), "2.0", "--cutoff", "input", "--seed", "1", "--freer-seed", "99", "-o", str(out_pfr1), "--quiet"]
+            ),
             0,
         )
         self.assertEqual(
-            sm.main([str(f0_pfr), "2.0", "--cutoff", "input", "--seed", "2", "--freer-seed", "99", "-o", str(out_pfr2), "--quiet"]),
+            sm.main(
+                [str(f0_pfr), "2.0", "--cutoff", "input", "--seed", "2", "--freer-seed", "99", "-o", str(out_pfr2), "--quiet"]
+            ),
             0,
         )
         fr1 = np.array(gemmi.read_mtz_file(str(out_pfr1)), copy=False)[:, 3]
@@ -457,7 +518,6 @@ class TestSIGFMaturitySuite(unittest.TestCase):
     # 4. Non-Default Forward Modes (Physical d_min=0, Wedge < 180, Multi-Turn, Gaussian)
     # ------------------------------------------------------------------
     def test_nondefault_forward_modes(self) -> None:
-        # (a) Physical forward mode (d_min <= 0 solves emergent resolution from B_Wilson & dose)
         out_phys = self.tmpdir / "sim_phys_d0.mtz"
         self.assertEqual(
             sm.main(
@@ -487,22 +547,9 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         self.assertEqual(len(m_ph.history), 3)
         self.assertIn("dose=", m_ph.history[2])
 
-        # (b) Narrow rotation wedge (< 180 deg): completeness drops & unpaired ISYM=1,2 mates appear
         out_w40 = self.tmpdir / "sim_wedge40.mtz"
         self.assertEqual(
-            sm.main(
-                [
-                    str(self.f0_anom),
-                    "1.9",
-                    "--wedge-deg",
-                    "40",
-                    "--seed",
-                    "8",
-                    "-o",
-                    str(out_w40),
-                    "--quiet",
-                ]
-            ),
+            sm.main([str(self.f0_anom), "1.9", "--wedge-deg", "40", "--seed", "8", "-o", str(out_w40), "--quiet"]),
             0,
         )
         m_w = gemmi.read_mtz_file(str(out_w40))
@@ -517,7 +564,6 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         unpaired = (isym_w == 1.0) | (isym_w == 2.0)
         self.assertTrue(np.all(~np.isfinite(dano_w[unpaired])), "Unpaired Friedel mates must have NaN DANO")
 
-        # (c) Multi-turn sweep: --n-det-pos 4 averages down pixel-locked calibration error vs --n-det-pos 1
         out_1pos = self.tmpdir / "sim_3600_1pos.mtz"
         out_4pos = self.tmpdir / "sim_3600_4pos.mtz"
         for npos, dst in (("1", out_1pos), ("4", out_4pos)):
@@ -555,7 +601,6 @@ class TestSIGFMaturitySuite(unittest.TestCase):
             r_1pos["optional_sdfac_audit"]["overall"]["shell_scaled_R_F_pct"],
         )
 
-        # (d) Alternative noise models (gaussian-i & gaussian-f)
         for nm in ("gaussian-i", "gaussian-f"):
             out_nm = self.tmpdir / f"sim_{nm}.mtz"
             self.assertEqual(
@@ -567,7 +612,6 @@ class TestSIGFMaturitySuite(unittest.TestCase):
     # 5. --deduce Round-Trip Replay & Strict RFC-8259 JSON Serialization
     # ------------------------------------------------------------------
     def test_deduce_roundtrip_replay_and_strict_json(self) -> None:
-        # Direct unit check of sanitize_json_numbers on NaN, +-Inf, and numpy scalars
         dirty = {
             "a": float("nan"),
             "b": float("inf"),
@@ -586,7 +630,6 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         self.assertIsNone(parsed["d"])
         self.assertEqual(parsed["arr"], [1.0, None, 3.0])
 
-        # Forward simulate -> blind deduce -> strict JSON -> execute suggested_replay_command
         sim_orig = self.tmpdir / "rt_orig.mtz"
         ded_json = self.tmpdir / "rt_deduced.json"
         ded_fonly_json = self.tmpdir / "rt_deduced_fonly.json"
@@ -634,7 +677,6 @@ class TestSIGFMaturitySuite(unittest.TestCase):
 
         replay_cmd = ded["physical_deduction"]["suggested_replay_command"]
         tokens = shlex.split(replay_cmd)
-        # Replace placeholder `F0.mtz` and append `-o <replay_mtz> --quiet`
         f0_idx = tokens.index("F0.mtz")
         replay_mtz = self.tmpdir / "rt_replayed.mtz"
         replay_args = [str(self.f0_anom)] + tokens[f0_idx + 1 :] + ["-o", str(replay_mtz), "--quiet"]
@@ -642,9 +684,9 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         self.assertGreater(gemmi.read_mtz_file(str(replay_mtz)).nreflections, 500)
 
     # ------------------------------------------------------------------
-    # 6. SF-mmCIF Real-Deposition Forensics (v2.4.2 - v2.4.4)
+    # 6. Controlled SF-mmCIF Edge-Case Forensics (Dual Scale, Friedel-Only, STARANISO, Overloads)
     # ------------------------------------------------------------------
-    def test_sf_mmcif_deposition_forensics(self) -> None:
+    def test_sf_mmcif_synthetic_edge_cases(self) -> None:
         sim_ref = self.tmpdir / "cif_source.mtz"
         self.assertEqual(
             sm.main(
@@ -694,21 +736,7 @@ class TestSIGFMaturitySuite(unittest.TestCase):
                 f"_symmetry.space_group_name_H-M '{sg_hm}'\n"
             )
 
-        # (a) Mislabeled amplitudes (F, SIGF) inside intensity_meas / intensity_sigma (2V6F-style)
-        cif_mislab = self.tmpdir / "mislabeled_f_in_i.cif"
-        lines = [
-            _cif_header("r2v6fsf"),
-            "loop_\n_refln.index_h\n_refln.index_k\n_refln.index_l\n_refln.intensity_meas\n_refln.intensity_sigma\n",
-        ]
-        for idx in np.flatnonzero(ok):
-            h, k, l = hkls[idx]
-            lines.append(f"{h} {k} {l} {f_v[idx]:.4f} {sf_v[idx]:.4f}\n")
-        cif_mislab.write_text("".join(lines), encoding="utf-8")
-        res_ml = dm.deduce_dataset_parameters(str(cif_mislab), n_residues=64)
-        self.assertTrue(res_ml["amplitude_conversion"]["mislabeled_amplitudes_in_intensity_column"])
-        self.assertLess(res_ml["amplitude_conversion"]["acentric_second_moment_ratio"], 1.40)
-
-        # (b) Dual (F, I) scale mismatch (F^2 / I = 25,000x, 6V0A-style)
+        # (a) Dual (F, I) scale mismatch (F^2 / I = 25,000x, 6V0A-style)
         cif_dual = self.tmpdir / "dual_scale_25000x.cif"
         lines = [
             _cif_header("r6v0asf"),
@@ -730,7 +758,7 @@ class TestSIGFMaturitySuite(unittest.TestCase):
             delta=0.15 * max(res_base["variance_and_anisotropy"]["g_shot_best_e2_per_ph"], 0.1),
         )
 
-        # (c) Friedel-only SF-mmCIF (pdbx_F_plus/minus with duplicated centrics, 25HL-style)
+        # (b) Friedel-only SF-mmCIF (pdbx_F_plus/minus with duplicated centrics, 25HL-style)
         cif_fr = self.tmpdir / "friedel_only.cif"
         _, _, is_cen, _ = sm.compute_symmetry_factors(mtz.spacegroup, hkls)
         lines = [
@@ -749,25 +777,7 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         res_fr = dm.deduce_dataset_parameters(str(cif_fr), n_residues=64)
         self.assertEqual(res_fr["file_metadata"]["n_valid_reflections"], int(np.sum(ok)))
 
-        # (d) Legacy sigma-less SF-mmCIF (SIGF = 0.0, 101M-style) + strict RFC-8259 JSON check on NaN fields!
-        cif_nosig = self.tmpdir / "sigmaless_101m.cif"
-        json_nosig = self.tmpdir / "sigmaless_101m.json"
-        lines = [
-            _cif_header("r101msf"),
-            "loop_\n_refln.index_h\n_refln.index_k\n_refln.index_l\n_refln.F_meas_au\n_refln.F_meas_sigma_au\n",
-        ]
-        for idx in np.flatnonzero(ok):
-            h, k, l = hkls[idx]
-            lines.append(f"{h} {k} {l} {f_v[idx]:.4f} 0.0000\n")
-        cif_nosig.write_text("".join(lines), encoding="utf-8")
-        self.assertEqual(dm.main([str(cif_nosig), "--json", str(json_nosig), "--quiet"]), 0)
-        parsed_nosig = _strict_json_loads(json_nosig.read_text(encoding="utf-8"))
-        self.assertTrue(parsed_nosig["amplitude_conversion"]["sigma_missing_or_zero"])
-        self.assertIsNone(parsed_nosig["variance_and_anisotropy"]["global"]["sigma_bg_med_e2"])
-        report_txt = dm.format_deduction_report(dm.deduce_dataset_parameters(str(cif_nosig)))
-        self.assertIn("sigma-less", report_txt.lower())
-
-        # (e) STARANISO ellipsoidal anisotropic cutoff vs spherical cutoff
+        # (c) STARANISO ellipsoidal anisotropic cutoff vs spherical cutoff
         cif_aniso = self.tmpdir / "staraniso_ellipsoid.cif"
         d_a, d_b, d_c = 1.85, 2.30, 2.85
         lines = [
@@ -787,7 +797,7 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         for obs_l, tru_l in zip(sorted(lims), [1.85, 2.30, 2.85]):
             self.assertAlmostEqual(obs_l, tru_l, delta=0.18)
 
-        # (f) Low-angle detector overload guard (false on complete 3.2A data, true when brightest low-d missing)
+        # (d) Low-angle detector overload guard
         self.assertFalse(res_base["geometry_and_passes"]["low_angle_overloads"]["detected"])
         d_arr = np.asarray(mtz.make_d_array(), dtype=np.float64)
         low_cand = ok & (d_arr >= 3.4) & (d_arr <= 11.0)
@@ -806,19 +816,75 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         self.assertTrue(res_ovld["geometry_and_passes"]["low_angle_overloads"]["detected"])
 
     # ------------------------------------------------------------------
-    # 7. Optional Real Recalibrated 1AHO Check (if present in workspace)
+    # 7. Real PDB Depositions & Recalibrated 1AHO (Bundled Offline Fixtures)
     # ------------------------------------------------------------------
-    def test_real_1aho_recal_if_present(self) -> None:
-        recal_p = REPO_ROOT / "1aho_recal_sigf.mtz"
-        if not recal_p.is_file():
-            self.skipTest("1aho_recal_sigf.mtz is a local untracked file")
-        out_j = self.tmpdir / "1aho_recal_ded.json"
-        self.assertEqual(dm.main([str(recal_p), "--n-residues", "64", "--json", str(out_j), "--quiet"]), 0)
-        ded = _strict_json_loads(out_j.read_text(encoding="utf-8"))
-        self.assertEqual(len(ded["geometry_and_passes"]["pass_boundaries"]), 0)
-        self.assertTrue(ded["geometry_and_passes"]["spindle_blind_cone"]["detected"])
-        self.assertTrue(ded["geometry_and_passes"]["low_angle_overloads"]["detected"])
-        self.assertFalse(ded["variance_and_anisotropy"]["background_profile"]["has_ice_rings"])
+    def test_real_pdb_depositions_and_1aho_recal_bundled(self) -> None:
+        # (a) Real PDB 1AHO-sf.cif (1997 Mar IP, 2 crystals, RT silica capillary, c-axis blind cone, 16-bit overloads)
+        cif_1aho = _gunzip_to(FIXTURES_DIR / "1AHO-sf.cif.gz", self.tmpdir / "1AHO-sf.cif")
+        json_1aho = self.tmpdir / "1AHO.json"
+        self.assertEqual(dm.main([str(cif_1aho), "--n-residues", "64", "--json", str(json_1aho), "--quiet"]), 0)
+        d_1aho = _strict_json_loads(json_1aho.read_text(encoding="utf-8"))
+        self.assertEqual(d_1aho["amplitude_conversion"]["truncate_mode"], "ccp4")
+        self.assertTrue(d_1aho["geometry_and_passes"]["spindle_blind_cone"]["detected"])
+        self.assertTrue(d_1aho["geometry_and_passes"]["spindle_blind_cone"]["axis"].startswith("c-axis"))
+        self.assertTrue(d_1aho["geometry_and_passes"]["low_angle_overloads"]["detected"])
+        self.assertGreaterEqual(len(d_1aho["geometry_and_passes"]["pass_boundaries"]), 1)
+        self.assertTrue(d_1aho["variance_and_anisotropy"]["background_profile"]["is_rt_capillary"])
+        self.assertTrue(d_1aho["physical_deduction"]["wavelength_bounds_A"]["cu_kalpha_1p54A_ruled_out"])
+
+        # (b) Real PDB 101M-sf.cif (legacy sigma-less myoglobin deposition; strict RFC-8259 null for NaN fields)
+        cif_101m = _gunzip_to(FIXTURES_DIR / "101M-sf.cif.gz", self.tmpdir / "101M-sf.cif")
+        json_101m = self.tmpdir / "101M.json"
+        self.assertEqual(dm.main([str(cif_101m), "--json", str(json_101m), "--quiet"]), 0)
+        d_101m = _strict_json_loads(json_101m.read_text(encoding="utf-8"))
+        self.assertTrue(d_101m["amplitude_conversion"]["sigma_missing_or_zero"])
+        self.assertIsNone(d_101m["variance_and_anisotropy"]["global"]["sigma_bg_med_e2"])
+        self.assertIn("sigma-less", dm.format_deduction_report(dm.deduce_dataset_parameters(str(cif_101m))).lower())
+
+        # (c) Real PDB 2V6F-sf.cif (amplitudes mislabeled inside _refln.intensity_meas / intensity_sigma)
+        cif_2v6f = _gunzip_to(FIXTURES_DIR / "2V6F-sf.cif.gz", self.tmpdir / "2V6F-sf.cif")
+        json_2v6f = self.tmpdir / "2V6F.json"
+        self.assertEqual(dm.main([str(cif_2v6f), "--json", str(json_2v6f), "--quiet"]), 0)
+        d_2v6f = _strict_json_loads(json_2v6f.read_text(encoding="utf-8"))
+        self.assertTrue(d_2v6f["amplitude_conversion"]["mislabeled_amplitudes_in_intensity_column"])
+        self.assertLess(d_2v6f["amplitude_conversion"]["acentric_second_moment_ratio"], 1.40)
+
+        # (d) Recalibrated experimental 1AHO MTZ (unified smooth SIGFP, zero pass-boundary steps, RT capillary preserved)
+        recal_mtz = _gunzip_to(FIXTURES_DIR / "1aho_recal_sigf.mtz.gz", self.tmpdir / "1aho_recal_sigf.mtz")
+        json_recal = self.tmpdir / "1aho_recal.json"
+        self.assertEqual(dm.main([str(recal_mtz), "--n-residues", "64", "--json", str(json_recal), "--quiet"]), 0)
+        d_recal = _strict_json_loads(json_recal.read_text(encoding="utf-8"))
+        self.assertEqual(len(d_recal["geometry_and_passes"]["pass_boundaries"]), 0)
+        self.assertTrue(d_recal["geometry_and_passes"]["spindle_blind_cone"]["detected"])
+        self.assertTrue(d_recal["geometry_and_passes"]["low_angle_overloads"]["detected"])
+        self.assertFalse(d_recal["variance_and_anisotropy"]["background_profile"]["has_ice_rings"])
+
+    # ------------------------------------------------------------------
+    # 8. Optional Extended Live-RCSB Deposition Sweep (SIGF_LIVE_RCSB=1)
+    # ------------------------------------------------------------------
+    @unittest.skipUnless(
+        os.environ.get("SIGF_LIVE_RCSB") == "1",
+        "Set SIGF_LIVE_RCSB=1 to download and test large multi-MB RCSB SF-mmCIF entries (7KR0, 6V0A, 25HL, 38MS)",
+    )
+    def test_live_rcsb_extended_depositions(self) -> None:
+        live_cases = [
+            (
+                "7KR0",
+                lambda d: d["geometry_and_passes"]["cutoff_type"] == "spherical"
+                and not d["geometry_and_passes"]["spindle_blind_cone"]["detected"],
+            ),
+            ("6V0A", lambda d: d["amplitude_conversion"]["f2_over_i_scale_ratio"] > 10000.0),
+            ("25HL", lambda d: d["file_metadata"]["n_valid_reflections"] > 1000),
+            ("38MS", lambda d: d["geometry_and_passes"]["cutoff_type"] == "ellipsoidal_anisotropic"),
+        ]
+        for pid, check_fn in live_cases:
+            cif_p = self.tmpdir / f"{pid}-sf.cif"
+            json_p = self.tmpdir / f"{pid}_live.json"
+            with urllib.request.urlopen(f"https://files.rcsb.org/download/{pid}-sf.cif.gz", timeout=45) as resp:
+                cif_p.write_bytes(gzip.decompress(resp.read()))
+            self.assertEqual(dm.main([str(cif_p), "--json", str(json_p), "--quiet"]), 0)
+            dd = _strict_json_loads(json_p.read_text(encoding="utf-8"))
+            self.assertTrue(check_fn(dd), f"Live RCSB forensics check failed on {pid}")
 
 
 if __name__ == "__main__":

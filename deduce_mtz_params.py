@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-deduce_mtz_params.py — Inverse forensic & physical parameter deduction from diffraction MTZ / SF-mmCIF files (v2.4.5).
+deduce_mtz_params.py — Inverse forensic & physical parameter deduction from diffraction MTZ / SF-mmCIF files (v2.4.6).
 
 Given a merged crystallographic reflection file containing (H, K, L, F, SIGF) [and optionally
 IMEAN, SIGIMEAN, F+/F-, I+/I-, ISYM, or a reference FC / PDB model], this module inverts the
@@ -78,7 +78,7 @@ from sim_reso_mtz import (
     nonbragg_incoherent_f2,
 )
 
-__version__ = "2.4.5"
+__version__ = "2.4.6"
 
 
 def sanitize_json_numbers(obj: Any) -> Any:

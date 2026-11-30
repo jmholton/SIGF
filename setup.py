@@ -18,4 +18,8 @@ class build_py(_build_py):
         self.copy_file(cal_src, os.path.join(self.build_lib, cal_name))
 
 
-setup(cmdclass={"build_py": build_py})
+setup(
+    license="MIT",
+    py_modules=["sim_reso_mtz", "deduce_mtz_params"],
+    cmdclass={"build_py": build_py},
+)

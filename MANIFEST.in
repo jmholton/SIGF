@@ -1,7 +1,8 @@
 include .gitattributes
+include CITATION.cff
 include LICENSE
 include README.md
 include pyproject.toml
 include setup.py
 include nanobragg2_calibration.json
-recursive-include tests *.py
+recursive-include tests *.py *.json *.gz

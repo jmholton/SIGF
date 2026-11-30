@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sigf"
-version = "2.4.5"
+version = "2.4.6"
 description = "Bi-directional macromolecular diffraction MTZ/mmCIF simulator (F0 -> F, SIGF) and blind inverse experimental parameter solver (F, SIGF -> beamline, crystal, mount, & processing forensics)."
 readme = "README.md"
-license = { file = "LICENSE" }
+dynamic = ["license"]
 authors = [
     { name = "James M. Holton", email = "JMHolton@lbl.gov" },
 ]
@@ -29,7 +29,6 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Physics",
@@ -45,6 +44,3 @@ Repository = "https://github.com/jmholton/SIGF"
 [project.scripts]
 sim-reso-mtz = "sim_reso_mtz:main"
 deduce-mtz-params = "deduce_mtz_params:main"
-
-[tool.setuptools]
-py-modules = ["sim_reso_mtz", "deduce_mtz_params"]

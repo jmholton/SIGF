@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sim_reso_mtz.py — Bi-directional nanoBragg2 / XDS / Aimless / XDSCONV diffraction simulator & inverse solver (v2.4.5).
+sim_reso_mtz.py — Bi-directional nanoBragg2 / XDS / Aimless / XDSCONV diffraction simulator & inverse solver (v2.4.6).
 
 Given a ground-truth structure-factor MTZ (F0) and a desired resolution limit d_min (Å) [or physical beam,
 crystal, background, mechanical, and dose parameters, or --deduce for blind inverse forensics], this tool:
@@ -37,7 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import gemmi
 import numpy as np
 
-__version__ = "2.4.5"
+__version__ = "2.4.6"
 
 
 CRITERION_KEY: Dict[str, str] = {

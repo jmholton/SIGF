@@ -108,16 +108,22 @@ Evaluated strictly out-of-sample on held-out seeds `.06–.10` (`574` Pilatus 6M
 | **`u_law std shellscaled`** | `0.899 / 0.898 (0.00)` | `0.862 / 0.857 (0.12)` | `0.872 / 0.865 (0.03)` | `0.907 / 0.898 (0.00)` | `0.923 / 0.928 (0.00)` |
 | **`zDANO std`** | `0.900 / 0.900 (0.00)` | `0.940 / 0.937 (0.03)` | `0.946 / 0.942 (0.03)` | `0.931 / 0.935 (0.00)` | `0.892 / 0.893 (0.00)` |
 
+> [!NOTE]
+> **Validation Scope:** Only the default `d_min`-driven forward path (`Pilatus 6M + XDS + XDSCONV` across `B_Wilson = 18.2–518.2 Å²`) is empirically calibrated and validated out-of-sample against held-out pixel-level `nanoBragg2` simulations (`574` held-out datasets above). The optional experimental overrides (`d_min <= 0` physical forward mode, `--wedge-deg < 180` partial wedges, `--dose-mgy` / `--auto-dose`, and beam/crystal/solvent/air/mechanical scaling flags) are analytical first-principles scaling models anchored to the `nanoBragg2` reference point (`NB2_REF`) and verified by directional and scale-invariance regression tests, rather than calibrated against separate multi-parameter `nanoBragg2` pixel sweeps.
+
 ---
 
 ## 6. Testing
 
-Run the self-contained regression and forensics suite with `pytest` or standard `unittest`:
+Run the self-contained regression, `v2.2` `FrightB0` golden-parity, packaging, and real-PDB forensics suite (`~10–25 s` offline) with `pytest` or standard `unittest`:
 
 ```bash
 pytest -v
 # or without pytest installed (e.g. under ccp4-python):
 python -m unittest discover -s tests -v
+
+# Optional: also fetch and verify large multi-MB RCSB SF-mmCIF entries (7KR0, 6V0A, 25HL, 38MS) live:
+SIGF_LIVE_RCSB=1 pytest -v
 ```
 
 ---
@@ -127,9 +133,9 @@ python -m unittest discover -s tests -v
 - `sim_reso_mtz.py` — Forward simulator CLI & Python API (`--deduce` dispatches to the inverse solver).
 - `deduce_mtz_params.py` — Blind inverse experimental & processing forensics CLI & Python API.
 - `nanobragg2_calibration.json` — 115-point empirical calibration table (`B_Wilson = 18.2–518.2 Å²`).
-- `build_calibration_v2.py` — Reproducible calibration extractor from raw `nanoBragg2` `FreeRed.mtz` runs.
-- `tests/test_sigf.py` — Regression suite covering forward simulation, review fixes, physical/wedge modes, `sdist`/wheel packaging, strict RFC-8259 JSON, and SF-mmCIF deposition forensics.
+- `build_calibration_v2.py` — Reproducible calibration extractor from raw `nanoBragg2` `FreeRed.mtz` runs (`--nb2-dir` or `NANOBRAGG2_DIR`).
+- `tests/` — Regression suite (`test_sigf.py`) and compressed `tests/fixtures/` (`FrightB0.mtz.gz` + 6-case `v2.2` golden parity table, recalibrated `1aho_recal_sigf.mtz.gz`, and real PDB depositions `1AHO-sf.cif.gz`, `101M-sf.cif.gz`, `2V6F-sf.cif.gz`).
 - `.github/workflows/ci.yml` — GitHub Actions CI across Python `3.9`–`3.14` on Linux, macOS, and Windows (including `sdist` $\to$ wheel install verification).
-- `pyproject.toml`, `setup.py`, & `MANIFEST.in` — PEP 621 package metadata, `sdist`/wheel data packaging (`nanobragg2_calibration.json`), and CLI entry points (`sim-reso-mtz`, `deduce-mtz-params`).
+- `pyproject.toml`, `setup.py`, `MANIFEST.in`, & `CITATION.cff` — Package metadata, `sdist`/wheel data packaging, CLI entry points (`sim-reso-mtz`, `deduce-mtz-params`), and citation metadata.
 - `LICENSE` — MIT License.
 

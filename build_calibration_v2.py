@@ -39,11 +39,11 @@ import sim_reso_mtz as sm
 DEFAULT_B0_FORM = 5.758475
 DEFAULT_B0_NOMINAL = 18.2
 DEFAULT_MAX_TRAIN_SEED = 5
-_LEGACY_NB2 = Path("/home/jamesh/projects/resolution/challenge/1aho_Bfac/nanoBragg2")
+_SIBLING_NB2 = HERE.parent / "nanoBragg2"
 DEFAULT_NB2 = Path(
     os.environ.get(
         "NANOBRAGG2_DIR",
-        str(HERE if (HERE / "FrightB0.mtz").is_file() else _LEGACY_NB2),
+        str(HERE if (HERE / "FrightB0.mtz").is_file() else _SIBLING_NB2),
     )
 )
 
