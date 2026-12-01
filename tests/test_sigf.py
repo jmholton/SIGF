@@ -845,6 +845,126 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         self.assertFalse(d_recal["variance_and_anisotropy"]["background_profile"]["has_ice_rings"])
 
     # ------------------------------------------------------------------
+    # 8. Two-Channel Radiation Damage Forward Model & Quartile Forensics
+    # ------------------------------------------------------------------
+    def test_radiation_damage_forward_and_inverse(self) -> None:
+        self.assertAlmostEqual(sm.rad_b_per_mgy_for_temp(100.0), 0.70, places=6)
+        self.assertAlmostEqual(sm.rad_b_per_mgy_for_temp(170.0), 0.70, places=6)
+        self.assertAlmostEqual(sm.rad_b_per_mgy_for_temp(277.0), 22.9, delta=0.5)
+        self.assertAlmostEqual(sm.rad_b_per_mgy_for_temp(293.0), 28.0, places=4)
+
+        # (a) Explicit --dose-mgy 0 must be byte-for-byte identical to omitting --dose-mgy, with zero damage flagged
+        out_nodose = self.tmpdir / "rad_nodose.mtz"
+        out_zerodose = self.tmpdir / "rad_zerodose.mtz"
+        base_args = [str(self.f0_anom), "1.55", "--xtal-size-um", "22", "--seed", "42", "--quiet"]
+        self.assertEqual(sm.main([*base_args, "-o", str(out_nodose)]), 0)
+        self.assertEqual(sm.main([*base_args, "--dose-mgy", "0", "--temp-k", "293", "-o", str(out_zerodose)]), 0)
+        self.assertEqual(_md5_bytes(out_nodose), _md5_bytes(out_zerodose))
+        ded_zero = dm.deduce_dataset_parameters(str(out_zerodose), n_residues=64)
+        self.assertFalse(ded_zero["variance_and_anisotropy"]["radiation_damage_signature"]["detected"])
+        self.assertEqual(len(ded_zero["variance_and_anisotropy"]["radiation_damage_signature"]["quartiles"]), 4)
+
+        # (b) Cryo high-dose sweep (15 MGy @ 100 K -> DeltaB_rad = 10.5 A^2) vs undamaged reference at fixed B0
+        out_cryo_0 = self.tmpdir / "rad_cryo_0mgy.mtz"
+        out_cryo_15 = self.tmpdir / "rad_cryo_15mgy.mtz"
+        self.assertEqual(
+            sm.main(
+                [
+                    str(self.f0_anom),
+                    "1.45",
+                    "--B-wilson",
+                    "22.0",
+                    "--dose-mgy",
+                    "0",
+                    "--keep-true",
+                    "--seed",
+                    "42",
+                    "-o",
+                    str(out_cryo_0),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        self.assertEqual(
+            sm.main(
+                [
+                    str(self.f0_anom),
+                    "1.45",
+                    "--B-wilson",
+                    "22.0",
+                    "--dose-mgy",
+                    "15.0",
+                    "--temp-k",
+                    "100",
+                    "--keep-true",
+                    "--seed",
+                    "42",
+                    "-o",
+                    str(out_cryo_15),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        ded_c0 = dm.deduce_dataset_parameters(str(out_cryo_0), n_residues=64, fc_col="F_true")
+        ded_c15_json = self.tmpdir / "rad_cryo_15.json"
+        self.assertEqual(
+            dm.main([str(out_cryo_15), "--n-residues", "64", "--fc-col", "F_true", "--json", str(ded_c15_json), "--quiet"]),
+            0,
+        )
+        ded_c15 = _strict_json_loads(ded_c15_json.read_text(encoding="utf-8"))
+        ded_c15_fonly = dm.deduce_dataset_parameters(str(out_cryo_15), f_only=True, n_residues=64)
+
+        self.assertFalse(ded_c0["variance_and_anisotropy"]["radiation_damage_signature"]["detected"])
+        rd15 = ded_c15["variance_and_anisotropy"]["radiation_damage_signature"]
+        self.assertTrue(rd15["detected"], f"Expected cryo 15 MGy damage signature, got {rd15}")
+        self.assertTrue(ded_c15_fonly["variance_and_anisotropy"]["radiation_damage_signature"]["detected"])
+        self.assertGreater(rd15["estimated_min_delta_B_rad_A2"], 2.5)
+        self.assertGreater(
+            ded_c15["wilson_and_resolution"]["B_form_pre_transfer"]
+            - ded_c0["wilson_and_resolution"]["B_form_pre_transfer"],
+            7.0,
+        )
+        self.assertGreater(
+            ded_c15["optional_sdfac_audit"]["overall"]["inferred_c_sysI_pct"],
+            ded_c0["optional_sdfac_audit"]["overall"]["inferred_c_sysI_pct"] + 0.8,
+        )
+
+        # (c) Room-temperature sweep (0.45 MGy @ 293 K at 1.85 A -> ~12.6 A^2 global B rise + high-angle strain + Luzzati drift)
+        out_rt = self.tmpdir / "rad_rt_450kgy.mtz"
+        self.assertEqual(
+            sm.main(
+                [
+                    str(self.f0_anom),
+                    "1.85",
+                    "--B-wilson",
+                    "16.0",
+                    "--xtal-size-um",
+                    "35",
+                    "--dose-mgy",
+                    "0.45",
+                    "--temp-k",
+                    "293",
+                    "--seed",
+                    "42",
+                    "-o",
+                    str(out_rt),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        ded_rt = dm.deduce_dataset_parameters(str(out_rt), n_residues=64)
+        rd_rt = ded_rt["variance_and_anisotropy"]["radiation_damage_signature"]
+        self.assertTrue(rd_rt["detected"], f"Expected 293 K 450 kGy damage signature, got {rd_rt}")
+        self.assertGreater(
+            max(rd_rt["quartiles"][2]["c_merged_pct"], rd_rt["quartiles"][3]["c_merged_pct"]),
+            rd_rt["quartiles"][0]["c_merged_pct"],
+        )
+        self.assertIn("INTRA-SWEEP RADIATION DAMAGE", dm.format_deduction_report(ded_rt))
+
+    # ------------------------------------------------------------------
     # 8. Optional Extended Live-RCSB Deposition Sweep (SIGF_LIVE_RCSB=1)
     # ------------------------------------------------------------------
     @unittest.skipUnless(

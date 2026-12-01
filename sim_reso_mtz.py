@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sim_reso_mtz.py — Bi-directional nanoBragg2 / XDS / Aimless / XDSCONV diffraction simulator & inverse solver (v2.4.6).
+sim_reso_mtz.py — Bi-directional nanoBragg2 / XDS / Aimless / XDSCONV diffraction simulator & inverse solver (v2.5.0).
 
 Given a ground-truth structure-factor MTZ (F0) and a desired resolution limit d_min (Å) [or physical beam,
 crystal, background, mechanical, and dose parameters, or --deduce for blind inverse forensics], this tool:
@@ -37,7 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import gemmi
 import numpy as np
 
-__version__ = "2.4.6"
+__version__ = "2.5.0"
 
 
 CRITERION_KEY: Dict[str, str] = {
@@ -331,9 +331,21 @@ NB2_REF: Dict[str, float] = {
     "dispersion_pct": 0.20,        # 0.20 % dlambda/lambda spectral dispersion
     "calib_err": 0.03,             # 3 % spatially correlated pixel-gain error
     "dose_mgy": 0.0,               # zero radiation damage in baseline nanoBragg2
-    "rad_b_per_mgy": 0.70,         # ~0.7 A^2 / MGy average wedge global B growth
+    "temp_k": 100.0,               # 100 K cryogenic baseline sample temperature
+    "rad_b_per_mgy": 0.70,         # ~0.7 A^2 / MGy average wedge global B growth at 100 K
     "cell_vol_A3": 56230.683,      # 1AHO: 45.9 * 40.7 * 30.1 A^3
 }
+
+
+def rad_b_per_mgy_for_temp(temp_k: float) -> float:
+    """Wedge-averaged global Wilson B increase per MGy of dose (A^2/MGy) vs sample temperature (K).
+    Anchored to 0.70 A^2/MGy at <=170 K (Bury & Garman 5MCC..5MCJ; Yabukarski 7LTD..7LU3) and rising
+    across the protein-solvent glass transition (~180-200 K) to ~22.9 A^2/MGy at 277 K (Yabukarski 2022)
+    and ~28.0 A^2/MGy at 293 K (de la Mora, Holton et al. PNAS 2020 D_1/2 ratio 15.3 / 0.57 MGy)."""
+    if temp_k <= 170.0:
+        return NB2_REF["rad_b_per_mgy"]
+    x_rt = min(1.0, max(0.0, (temp_k - 170.0) / 123.0))
+    return NB2_REF["rad_b_per_mgy"] + 27.3 * (x_rt ** 1.5)
 
 # Exact molecular structure-factor curves F(s) vs s = sin(theta)/lambda (A^-1)
 # sampled directly from nanoBragg/water.stol and nanoBragg/air.stol:
@@ -467,6 +479,8 @@ def has_experimental_overrides(args: argparse.Namespace) -> bool:
             getattr(args, "spindle_vel_err", None) is not None,
             int(getattr(args, "n_det_pos", 1) or 1) != 1,
             getattr(args, "dose_mgy", None) is not None,
+            bool(getattr(args, "auto_dose", False)),
+            getattr(args, "temp_k", None) is not None,
             getattr(args, "rad_b_per_mgy", None) is not None,
             float(getattr(args, "d_min", 2.0)) <= 0.0,
         ]
@@ -606,8 +620,10 @@ def resolve_experimental_config(
         s_lumped ** 2 + s_flicker ** 2 + s_jitter ** 2 + s_vib ** 2 + s_wobble ** 2
     )
 
+    raw_temp_k = getattr(args, "temp_k", None)
+    temp_k = max(4.0, float(raw_temp_k)) if raw_temp_k is not None else NB2_REF["temp_k"]
     raw_rad_b = getattr(args, "rad_b_per_mgy", None)
-    rad_b_per_mgy = float(raw_rad_b) if raw_rad_b is not None else NB2_REF["rad_b_per_mgy"]
+    rad_b_per_mgy = float(raw_rad_b) if raw_rad_b is not None else rad_b_per_mgy_for_temp(temp_k)
     if getattr(args, "dose_mgy", None) is not None:
         dose_mgy = max(0.0, float(args.dose_mgy))
     elif getattr(args, "auto_dose", False):
@@ -616,14 +632,15 @@ def resolve_experimental_config(
         dose_mgy = (fluence_um2 / 2.0e10) * ((wavelength / 1.0) ** 2)
     else:
         dose_mgy = 0.0
-        if raw_rad_b is not None and not getattr(args, "quiet", False):
+        if (raw_rad_b is not None or raw_temp_k is not None) and not getattr(args, "quiet", False):
             print(
-                "WARNING: --rad-b-per-mgy was specified without --dose-mgy or --auto-dose; "
+                "WARNING: --rad-b-per-mgy or --temp-k was specified without --dose-mgy or --auto-dose; "
                 "radiation dose defaults to 0.0 MGy unless --dose-mgy or --auto-dose is also given.",
                 file=sys.stderr,
             )
 
     delta_b_rad = max(0.0, rad_b_per_mgy * dose_mgy)
+    delta_b_rad_eff = delta_b_rad / (1.0 + 0.04 * delta_b_rad)
 
     # Dimensionless physical scaling ratios relative to nanoBragg2 baseline
     gamma_wedge = wedge_deg / NB2_REF["wedge_deg"]
@@ -682,7 +699,10 @@ def resolve_experimental_config(
         "sigma_vib": s_vib,
         "sigma_wobble": s_wobble,
         "dose_mgy": dose_mgy,
+        "temp_k": temp_k,
+        "rad_b_per_mgy": rad_b_per_mgy,
         "delta_b_rad": delta_b_rad,
+        "delta_b_rad_eff": delta_b_rad_eff,
         "scale_by_cell": bool(getattr(args, "scale_by_cell", False)),
         "cell_vol_A3": float(cell_vol_A3),
         "gamma_wedge": gamma_wedge,
@@ -781,6 +801,7 @@ def compute_sigi_deterministic_terms(
     f_ring: np.ndarray,
     exp_cfg: Optional[Dict[str, Any]] = None,
     bg_var_mult: Optional[np.ndarray] = None,
+    i_wil_signal: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
     """Single shared deterministic SIGIMEAN error model used by both analytical criterion solvers
     and per-reflection dataset simulation (bit-identical on the default !exp_cfg['active'] path)."""
@@ -791,21 +812,33 @@ def compute_sigi_deterministic_terms(
         + float(cal_p["w_wat"]) * wat_bump
         + float(cal_p.get("b2_cor", 0.0)) * cor_bump
     )
-    g_shot = float(cal_p["g_shot"]) * scale_i
-    c_sig = float(cal_p["c_sig"])
+    g_shot: Any = float(cal_p["g_shot"]) * scale_i
+    c_sig: Any = float(cal_p["c_sig"])
 
     if exp_cfg is None or not exp_cfg.get("active", False):
         mult_factor = np.sqrt(float(m_max) / (m_pg_float * f_ring))
         mult_factor_pix = mult_factor
-        c_sig_cal = c_sig
+        c_sig_cal = float(c_sig)
         c_sig_nc = 0.0
     else:
         if bg_var_mult is not None:
             sig_bg = sig_bg * np.sqrt(bg_var_mult)
         g_shot = g_shot / exp_cfg["gamma_g_obs"]
-        c_sig_cal = c_sig * exp_cfg["f_cal"]
+        c_sig_cal = float(c_sig) * exp_cfg["f_cal"]
         c_sig_nc = exp_cfg["sigma_noncal"] / math.sqrt(max(float(m_max), 1.0))
         c_sig = math.sqrt(c_sig_cal * c_sig_cal + c_sig_nc * c_sig_nc)
+        d_b_rad = float(exp_cfg.get("delta_b_rad", 0.0))
+        if d_b_rad > 0.0:
+            d_b_eff = float(exp_cfg.get("delta_b_rad_eff", d_b_rad / (1.0 + 0.04 * d_b_rad)))
+            iw_ref = i_wil_signal if i_wil_signal is not None else i_signal
+            # Two-channel intra-sweep radiation-damage non-isomorphism calibrated across 60 PDB dose datasets:
+            # (1) Luzzati linear-in-I structural/chemical drift (iw_ref already includes exp(-2*B_form*s^2),
+            #     so exp(-18*s^2) adds only excess Delta_B_site ~ 9 A^2 of mobile S-S / carboxylate sites)
+            g_rad_luzz = (1.0 / 6.0) * (0.042 ** 2) * d_b_rad * np.exp(-18.0 * (s_mag * s_mag)) * iw_ref
+            g_shot = g_shot + g_rad_luzz
+            # (2) Multiplicative + unit-cell expansion strain floor rising with u_det^2
+            c_rad_sig = 0.0045 * d_b_eff * (0.25 + 0.75 * (u_det * u_det))
+            c_sig = np.sqrt(c_sig * c_sig + c_rad_sig * c_rad_sig)
         gw = exp_cfg["gamma_wedge"]
         gp = exp_cfg["gamma_pix"]
         raw_obs = gw * m_pg_float * f_ring
@@ -875,8 +908,14 @@ def compute_scatter_and_sys_terms(
         assert exp_cfg is not None
         f_cal = exp_cfg["f_cal"]
         gp = max(exp_cfg["gamma_pix"], 0.02)
-        rad_sys_mean = 0.0025 * exp_cfg["dose_mgy"]
-        rad_sys_diff = 0.0040 * exp_cfg["dose_mgy"]
+        d_b_rad = float(exp_cfg.get("delta_b_rad", 0.0))
+        if d_b_rad > 0.0:
+            d_b_eff = float(exp_cfg.get("delta_b_rad_eff", d_b_rad / (1.0 + 0.04 * d_b_rad)))
+            rad_sys_mean: Any = 0.0065 * d_b_eff * (0.45 + 0.55 * (u_det * u_det))
+            rad_sys_diff: Any = 0.0090 * d_b_eff * (0.40 + 0.60 * (u_det * u_det))
+        else:
+            rad_sys_mean = 0.0
+            rad_sys_diff = 0.0
         # Pixel-anchored calibration error floors at distinct pixel count (gamma_pix),
         # whereas non-calibration errors (flicker, jitter, vibration, wobble) keep averaging with eff_obs!
         c_cal_rem_mean_sq = np.maximum(
@@ -2038,6 +2077,7 @@ def _simulate_intensities_and_amplitudes(
         tr["f_ring"],
         exp_cfg=exp_cfg,
         bg_var_mult=tr["bg_var_mult"],
+        i_wil_signal=tr["i_wil"] * tr["t_u"],
     )
     rms_si = float(cal_p["rms_ln_si"])
     rms_si_cor = float(cal_p.get("rms_ln_si_cor", rms_si))
@@ -2477,7 +2517,7 @@ def _print_simulation_summary(
         nc_str = f"{100*exp_cfg['sigma_noncal']:.2f}% ({', '.join(nc_parts)})" if nc_parts else "0.00%"
         print(
             f"  Fractional errors : calib_err (pixel-locked) = {100*exp_cfg['calib_err']:.2f}%, "
-            f"noncal_err (non-repeating) = {nc_str}, dose = {exp_cfg['dose_mgy']:.2f} MGy (+{exp_cfg['delta_b_rad']:.2f} A^2)"
+            f"noncal_err (non-repeating) = {nc_str}, dose = {exp_cfg['dose_mgy']:.2f} MGy @ {exp_cfg['temp_k']:.0f} K (+{exp_cfg['delta_b_rad']:.2f} A^2)"
         )
     print(f"  Input B0          : {geom['b0_nom_used']:.2f} A^2 (nanoBragg2 gauge) | {geom['b0_form_used']:.2f} A^2 (form-factor Wilson B)")
     print(f"  Target B_Wilson   : {b_wilson:.2f} A^2 (nanoBragg2 gauge) | {b_true_cryst:.2f} A^2 (form-factor Wilson B)")
@@ -2661,9 +2701,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     eg.add_argument("--sample-vib-um", type=float, default=None, help="Cryo-stream sample/loop transverse RMS vibration in um (couples to beam_size_um, xtal_size_um, frame time; default: 0.0).")
     eg.add_argument("--spindle-wobble-um", type=float, default=None, help="Goniometer spindle sphere-of-confusion RMS runout in um (couples to beam_size_um, xtal_size_um; default: 0.0).")
     eg.add_argument("--spindle-vel-err", type=float, default=None, help="Spindle angular velocity fractional ripple d(omega)/omega (default: 0.0).")
-    eg.add_argument("--dose-mgy", type=float, default=None, help="Absorbed X-ray dose in MGy (adds global B growth and non-isomorphism; default: 0.0).")
+    eg.add_argument("--dose-mgy", type=float, default=None, help="Absorbed X-ray dose in MGy (adds global B growth and two-channel Luzzati + strain non-isomorphism; default: 0.0).")
     eg.add_argument("--auto-dose", action="store_true", help="Estimate absorbed dose (MGy) automatically from incident photon fluence and wavelength.")
-    eg.add_argument("--rad-b-per-mgy", type=float, default=None, help="Wedge-averaged global Wilson B increase per MGy of dose (default: 0.70 A^2/MGy when --dose-mgy or --auto-dose is active).")
+    eg.add_argument("--temp-k", type=float, default=None, help="Sample temperature in Kelvin for automatic radiation-damage rate vs dose (default: 100 K -> 0.70 A^2/MGy; 277 K -> 22.9 A^2/MGy; 293 K -> 28.0 A^2/MGy).")
+    eg.add_argument("--rad-b-per-mgy", type=float, default=None, help="Explicit override for wedge-averaged global Wilson B increase per MGy of dose (overrides --temp-k curve).")
     eg.add_argument("--scale-by-cell", action="store_true", help="Apply scale-invariant Darwin unit-cell volume scaling relative to 1AHO (56,231 A^3).")
 
     ig = p.add_argument_group(

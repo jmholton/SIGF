@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-deduce_mtz_params.py — Inverse forensic & physical parameter deduction from diffraction MTZ / SF-mmCIF files (v2.4.6).
+deduce_mtz_params.py — Inverse forensic & physical parameter deduction from diffraction MTZ / SF-mmCIF files (v2.5.0).
 
 Given a merged crystallographic reflection file containing (H, K, L, F, SIGF) [and optionally
 IMEAN, SIGIMEAN, F+/F-, I+/I-, ISYM, or a reference FC / PDB model], this module inverts the
@@ -78,7 +78,7 @@ from sim_reso_mtz import (
     nonbragg_incoherent_f2,
 )
 
-__version__ = "2.4.6"
+__version__ = "2.5.0"
 
 
 def sanitize_json_numbers(obj: Any) -> Any:
@@ -1585,9 +1585,11 @@ def fit_variance_and_anisotropy(
     is_centric: np.ndarray,
     isym: Optional[np.ndarray],
     geom_info: Dict[str, Any],
+    d_cc12: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Fit SIGI_ref^2 = sigma_bg^2(d) + g_shot * I + c_merged^2 * I^2 jointly across (shell, I-octile),
-    plus directional SIGF anisotropy, symmetry-multiplicity scaling exponent, and per-zone fits."""
+    plus directional SIGF anisotropy, symmetry-multiplicity scaling exponent, per-zone fits, and
+    quartile intra-sweep radiation-damage forensics."""
     if not bool(np.any(np.isfinite(sig_i_e2) & (sig_i_e2 > 0.0))):
         return {
             "global": {
@@ -1616,6 +1618,13 @@ def fit_variance_and_anisotropy(
                 "max_ice_spike_ratio": 1.0,
             },
             "anomalous_sigma_model": {"detected": False},
+            "radiation_damage_signature": {
+                "detected": False,
+                "high_angle_strain_detected": False,
+                "luzzati_inversion_detected": False,
+                "estimated_min_delta_B_rad_A2": 0.0,
+                "quartiles": [],
+            },
         }
     d_edg = geom_info["inferred_d_edge_A"]
     if geom_info["cutoff_type"] == "detector_corners":
@@ -1936,6 +1945,90 @@ def fit_variance_and_anisotropy(
             ),
         }
 
+    # Quartile s^2 variance profiling for intra-sweep radiation-damage non-isomorphism:
+    # Fits each equal-count signal-bearing s^2 quartile (Q1 lowest s^2 .. Q4 highest s^2) independently
+    # with its own (g_shot, c_merged) so natural Darwin 1/LP(s) rises never alias into spurious c_merged(s),
+    # then tests two physical channels on single-pass datasets:
+    #   (1) High-angle unit-cell strain / B-decay floor: c_merged rises steeply from Q1/Q2 to Q3/Q4;
+    #   (2) Luzzati structural/chemical drift: low-angle g_shot(Q1) inverts Darwin's 1/LP law above Q3/Q4.
+    raddam_sig: Dict[str, Any] = {
+        "detected": False,
+        "high_angle_strain_detected": False,
+        "luzzati_inversion_detected": False,
+        "estimated_min_delta_B_rad_A2": 0.0,
+        "quartiles": [],
+    }
+    q_base = interior
+    if d_cc12 is not None and math.isfinite(float(d_cc12)) and float(d_cc12) > 0.0 and bool(np.any(interior)):
+        d_int_min = float(np.min(d[interior]))
+        # Only trim extreme unphysical empty-lattice padding (d_cc12 > 1.85 * d_min_interior);
+        # keep q_base inside detector interior (u_det <= 1.02) so corner T_xds(u) roll-off never inflates g_shot(Q4)!
+        if float(d_cc12) > 1.85 * d_int_min:
+            cand_q = interior & (d >= 0.65 * float(d_cc12))
+            if int(np.sum(cand_q)) >= 240:
+                q_base = cand_q
+    if int(np.sum(q_base)) >= 240 and not anomalous_sigma["detected"]:
+        qs_q = np.quantile(s2[q_base], [0.0, 0.25, 0.50, 0.75, 1.0])
+        qs_q[0] -= 1e-9
+        qs_q[-1] += 1e-9
+        q_raw: List[Dict[str, Any]] = []
+        q_list: List[Dict[str, Any]] = []
+        for qi in range(4):
+            mq = q_base & (s2 >= qs_q[qi]) & (s2 <= qs_q[qi + 1])
+            qf = _fit_2d_zone(mq)
+            q_raw.append(qf)
+            q_list.append(
+                {
+                    "quartile": qi + 1,
+                    "n": int(qf["n"]),
+                    "d_med_A": round(float(np.median(d[mq])), 3),
+                    "sigma_bg_med_e2": round(float(qf["sigma_bg_med_e2"]), 2),
+                    "g_shot_e2_per_ph": round(float(qf["g_shot_e2_per_ph"]), 3),
+                    "c_merged_pct": round(100.0 * float(qf["c_merged"]), 3),
+                }
+            )
+        raddam_sig["quartiles"] = q_list
+        c_q = [float(q["c_merged"]) for q in q_raw]
+        g_q = [float(q["g_shot_e2_per_ph"]) for q in q_raw]
+        if not bnds and all(math.isfinite(x) for x in c_q + g_q):
+            c_low = 0.5 * (c_q[0] + c_q[1])
+            c_high = max(c_q[3], c_q[2]) if (c_q[3] >= 0.018 or c_q[2] >= 0.020) else c_q[3]
+            near_cor = (u_det > 1.02) & (u_det <= 1.14)
+            if geom_info["cutoff_type"] == "detector_corners" and int(np.sum(near_cor)) >= 250:
+                c_cor = float(_fit_2d_zone(near_cor)["c_merged"])
+                if math.isfinite(c_cor) and c_cor > c_high:
+                    c_high = c_cor
+            high_strain = bool((c_high >= 0.020) and (c_high >= max(c_low + 0.010, 1.80 * c_low)))
+            g_ref_hi = g_q[3] if g_q[3] >= 0.15 else g_q[2]
+            luzz_inv = bool(
+                (g_q[0] >= 1.5)
+                and (g_ref_hi >= 0.15)
+                and (g_q[0] >= 1.75 * g_ref_hi)
+                and (g_q[0] >= 1.25 * g_q[2])
+            )
+            if high_strain or luzz_inv:
+                c_rad_exc = math.sqrt(max(0.0, c_high * c_high - c_low * c_low))
+                db_from_c = c_rad_exc / 0.0038 if high_strain else 0.0
+                db_from_g = 3.2 * math.log(max(g_q[0] / max(g_ref_hi, 1e-3), 1.0)) if luzz_inv else 0.0
+                est_db = round(max(db_from_c, db_from_g), 2)
+                modes = []
+                if high_strain:
+                    modes.append(f"high-angle strain/decay c_merged {100*c_low:.2f}% -> {100*c_high:.2f}%")
+                if luzz_inv:
+                    modes.append(f"Luzzati drift g_shot Q1={g_q[0]:.2f} > Q4={g_ref_hi:.2f} e^2/ph")
+                raddam_sig.update(
+                    {
+                        "detected": True,
+                        "high_angle_strain_detected": high_strain,
+                        "luzzati_inversion_detected": luzz_inv,
+                        "estimated_min_delta_B_rad_A2": est_db,
+                        "diagnosis": (
+                            f"INTRA-SWEEP RADIATION DAMAGE / NON-ISOMORPHISM ({'; '.join(modes)}; "
+                            f"est. DeltaB_rad >= {est_db:.1f} A^2)"
+                        ),
+                    }
+                )
+
     return {
         "global": global_fit,
         "g_shot_best_e2_per_ph": float(g_shot_best),
@@ -1947,6 +2040,7 @@ def fit_variance_and_anisotropy(
         "wedge_deg_from_isym": wedge_from_isym,
         "background_profile": bg_class,
         "anomalous_sigma_model": anomalous_sigma,
+        "radiation_damage_signature": raddam_sig,
     }
 
 
@@ -2459,6 +2553,7 @@ def deduce_dataset_parameters(
         is_centric[val],
         isym_arr[val] if isym_arr is not None else None,
         geom_clean,
+        d_cc12=wilson.get("d_cc12_030"),
     )
 
     phys = deduce_physical_parameters_and_replay(
@@ -2647,6 +2742,12 @@ def format_deduction_report(res: Dict[str, Any]) -> str:
         )
     if va.get("anomalous_sigma_model", {}).get("detected"):
         lines.append(f"  SIGF model check  : {va['anomalous_sigma_model']['diagnosis']}")
+    rd_sig = va.get("radiation_damage_signature", {})
+    if rd_sig.get("detected"):
+        lines.append(f"  Radiation damage  : {rd_sig['diagnosis']}")
+    elif rd_sig.get("quartiles"):
+        q_cs = ", ".join(f"Q{q['quartile']}={q['c_merged_pct']:.2f}%" for q in rd_sig["quartiles"])
+        lines.append(f"  Radiation damage  : None detected across s^2 quartiles (c_merged: {q_cs})")
     lines.append(f"  Background mount  : {bg_p['mount_regime']}")
     if "variance_fractions" in bg_p:
         vf_d = bg_p["variance_fractions"]
