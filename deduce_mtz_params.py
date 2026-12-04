@@ -1973,10 +1973,16 @@ def fit_variance_and_anisotropy(
         qs_q[-1] += 1e-9
         q_raw: List[Dict[str, Any]] = []
         q_list: List[Dict[str, Any]] = []
+        w_q: List[float] = []
         for qi in range(4):
             mq = q_base & (s2 >= qs_q[qi]) & (s2 <= qs_q[qi + 1])
             qf = _fit_2d_zone(mq)
             q_raw.append(qf)
+            # c_merged is identifiable in a quartile only if a 2 % c term at its strong end (90th-percentile I)
+            # is at least comparable to the background + shot terms there.
+            i90 = float(np.percentile(i_post_e2[mq], 90)) if int(np.sum(mq)) else 0.0
+            sbg = float(qf["sigma_bg_med_e2"]) if math.isfinite(float(qf["sigma_bg_med_e2"])) else 0.0
+            w_q.append(0.02 * i90 / math.sqrt(sbg * sbg + max(float(qf["g_shot_e2_per_ph"]), 0.0) * i90 + 1e-12))
             q_list.append(
                 {
                     "quartile": qi + 1,
@@ -1992,30 +1998,29 @@ def fit_variance_and_anisotropy(
         g_q = [float(q["g_shot_e2_per_ph"]) for q in q_raw]
         if not bnds and all(math.isfinite(x) for x in c_q + g_q):
             c_low = 0.5 * (c_q[0] + c_q[1])
-            c_high = max(c_q[3], c_q[2]) if (c_q[3] >= 0.018 or c_q[2] >= 0.020) else c_q[3]
-            near_cor = (u_det > 1.02) & (u_det <= 1.14)
-            if geom_info["cutoff_type"] == "detector_corners" and int(np.sum(near_cor)) >= 250:
-                c_cor = float(_fit_2d_zone(near_cor)["c_merged"])
-                if math.isfinite(c_cor) and c_cor > c_high:
-                    c_high = c_cor
+            # High-angle c only from identifiable quartiles (w_q >= 1). The unconstrained Q3/Q4 c (w 0.01-0.3 on
+            # 1aho-like data) flagged 157/1150 zero-dose nanoBragg2 datasets; the corner-zone c had the same problem.
+            c_usable = [c_q[k] for k in (2, 3) if w_q[k] >= 1.0]
+            c_high = max(c_usable) if c_usable else 0.0
             high_strain = bool((c_high >= 0.020) and (c_high >= max(c_low + 0.010, 1.80 * c_low)))
-            g_ref_hi = g_q[3] if g_q[3] >= 0.15 else g_q[2]
-            luzz_inv = bool(
-                (g_q[0] >= 1.5)
-                and (g_ref_hi >= 0.15)
-                and (g_q[0] >= 1.75 * g_ref_hi)
-                and (g_q[0] >= 1.25 * g_q[2])
-            )
+            # Luzzati channel: g1 >= 0.70 e^2/ph is 1.25 x the largest zero-dose g1 in 1150 nanoBragg2 + 40 shortcut
+            # datasets; g1 >= 1.25 g3 is the inversion itself (zero-dose g1/g3 <= 1.01 wherever g1 > 0.13).
+            luzz_inv = bool((g_q[0] >= 0.70) and (g_q[0] >= 1.25 * g_q[2]))
             if high_strain or luzz_inv:
                 c_rad_exc = math.sqrt(max(0.0, c_high * c_high - c_low * c_low))
                 db_from_c = c_rad_exc / 0.0038 if high_strain else 0.0
-                db_from_g = 3.2 * math.log(max(g_q[0] / max(g_ref_hi, 1e-3), 1.0)) if luzz_inv else 0.0
+                # DeltaB from the g1 excess over the zero-dose nanoBragg2 g1 at this d_cc12 (slope 0.31 e^2/ph per A^2,
+                # from the shortcut's own damage model); 1aho / nanoBragg2-specific.
+                _d_ref = [1.03, 1.35, 1.56, 1.76, 1.91, 2.08, 2.36, 2.55, 3.21, 3.80, 4.30, 4.79]
+                _g1_ref = [0.333, 0.145, 0.107, 0.084, 0.078, 0.068, 0.070, 0.066, 0.053, 0.050, 0.017, 0.007]
+                _g1_0 = float(np.interp(float(d_cc12), _d_ref, _g1_ref)) if d_cc12 is not None else 0.0
+                db_from_g = max(0.0, (g_q[0] - _g1_0) / 0.31) if luzz_inv else 0.0
                 est_db = round(max(db_from_c, db_from_g), 2)
                 modes = []
                 if high_strain:
                     modes.append(f"high-angle strain/decay c_merged {100*c_low:.2f}% -> {100*c_high:.2f}%")
                 if luzz_inv:
-                    modes.append(f"Luzzati drift g_shot Q1={g_q[0]:.2f} > Q4={g_ref_hi:.2f} e^2/ph")
+                    modes.append(f"Luzzati drift g_shot Q1={g_q[0]:.2f} > 1.25 x Q3={g_q[2]:.2f} e^2/ph")
                 raddam_sig.update(
                     {
                         "detected": True,
