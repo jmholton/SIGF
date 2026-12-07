@@ -965,6 +965,102 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         self.assertIn("INTRA-SWEEP RADIATION DAMAGE", dm.format_deduction_report(ded_rt))
 
     # ------------------------------------------------------------------
+    # 7b. Anisotropic F0 blur (--aniso-bcart / --aniso-baxes / --aniso-traceless)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _truth_by_hkl(path: Path):
+        m = gemmi.read_mtz_file(str(path))
+        a = np.array(m, copy=False)
+        hkl = np.rint(a[:, :3]).astype(np.int64)
+        it = a[:, m.column_with_label("I_true").idx].astype(np.float64)
+        return m, {tuple(h): v for h, v in zip(hkl.tolist(), it.tolist())}
+
+    def _fit_aniso_from_truth(self, path_aniso: Path, path_plain: Path) -> np.ndarray:
+        """Fit ln(I_true_aniso / I_true_plain) = k + b s^2 - 1/2 s^T B_tl s; return traceless B_tl (3x3)."""
+        m, ta = self._truth_by_hkl(path_aniso)
+        _, tp = self._truth_by_hkl(path_plain)
+        keys = [k for k in ta if k in tp and ta[k] > 1e-3 and tp[k] > 1e-3]
+        self.assertGreater(len(keys), 500)
+        hkl = np.array(keys, dtype=np.float64)
+        y = np.log(np.array([ta[k] for k in keys]) / np.array([tp[k] for k in keys]))
+        s = hkl @ np.array(m.cell.frac.mat.tolist(), dtype=np.float64)
+        sx, sy, sz = s[:, 0], s[:, 1], s[:, 2]
+        x = np.column_stack(
+            [np.ones_like(sx), sx * sx + sy * sy + sz * sz, sx * sx - sz * sz, sy * sy - sz * sz,
+             2 * sx * sy, 2 * sx * sz, 2 * sy * sz]
+        )
+        c = np.linalg.lstsq(x, y, rcond=None)[0]
+        b11, b22, b12, b13, b23 = (-2.0 * c[2:]).tolist()
+        return np.array([[b11, b12, b13], [b12, b22, b23], [b13, b23, -b11 - b22]])
+
+    def test_aniso_blur_forward(self) -> None:
+        import contextlib
+        import io
+
+        f0 = str(self.f0_merged)
+        base = [f0, "1.6", "--seed", "3", "--keep-true", "--phi-col", "PHIC", "--quiet"]
+        out = {k: self.tmpdir / f"an_{k}.mtz" for k in ("plain", "zero", "iso10", "tl", "offdiag")}
+        self.assertEqual(sm.main(base + ["-o", str(out["plain"])]), 0)
+        self.assertEqual(sm.main(base + ["--aniso-baxes", "0", "0", "0", "-o", str(out["zero"])]), 0)
+        self.assertEqual(sm.main(base + ["--aniso-baxes", "10", "10", "10", "-o", str(out["iso10"])]), 0)
+        self.assertEqual(
+            sm.main(base + ["--aniso-baxes", "0", "30", "0", "--aniso-traceless", "-o", str(out["tl"])]), 0
+        )
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(
+                sm.main(base + ["--aniso-bcart", "0", "0", "0", "5", "0", "0", "-o", str(out["offdiag"])]), 0
+            )
+        self.assertIn("breaks", err.getvalue())
+
+        m_plain = gemmi.read_mtz_file(str(out["plain"]))
+        a_plain = np.array(m_plain, copy=True)
+        # A zero tensor, and an off-diagonal tensor that P212121 symmetry averages to zero, change no data.
+        for k in ("zero", "offdiag"):
+            m_k = gemmi.read_mtz_file(str(out[k]))
+            np.testing.assert_array_equal(np.array(m_k, copy=False), a_plain)
+            self.assertIn("aniso B11..B23 = 0.000 0.000 0.000 0.000 0.000 0.000", m_k.history[-1])
+
+        # An isotropic tensor is absorbed by the d_min-driven B solve: same ground truth up to the solver's
+        # tolerance (residual isotropic B well under 0.2 A^2).
+        m_iso = gemmi.read_mtz_file(str(out["iso10"]))
+        a_iso = np.array(m_iso, copy=False)
+        self.assertEqual(a_iso.shape, a_plain.shape)
+        ft = m_plain.column_with_label("F_true").idx
+        ok = (a_plain[:, ft] > 1e-2) & (a_iso[:, ft] > 1e-2)
+        inv_d2 = np.asarray(m_plain.make_1_d2_array(), dtype=np.float64)[ok]
+        lr = np.log(a_iso[ok, ft].astype(np.float64) / a_plain[ok, ft])
+        slope, icp = np.polyfit(inv_d2, lr, 1)
+        self.assertLess(abs(-4.0 * slope), 0.2, f"residual isotropic B {-4.0 * slope:.3f} A^2")
+        self.assertLess(abs(icp), 1e-3)
+
+        # A traceless tensor survives the simulation exactly in the noise-free truth columns.
+        bt = self._fit_aniso_from_truth(out["tl"], out["plain"])
+        np.testing.assert_allclose(bt, np.diag([-10.0, 20.0, -10.0]), atol=0.05)
+
+        # An off-diagonal tensor is kept in P1.
+        f0_p1 = _make_synthetic_f0_mtz(
+            self.tmpdir / "f0_p1.mtz", sg_name="P 1", cell_pars=(30.0, 34.0, 38.0, 90.0, 90.0, 90.0),
+            d_min=1.9, anomalous=False,
+        )
+        base_p1 = [str(f0_p1), "2.2", "--seed", "4", "--keep-true", "--quiet"]
+        out_p1 = self.tmpdir / "an_p1_plain.mtz"
+        out_p1b = self.tmpdir / "an_p1_b12.mtz"
+        self.assertEqual(sm.main(base_p1 + ["-o", str(out_p1)]), 0)
+        self.assertEqual(sm.main(base_p1 + ["--aniso-bcart", "4", "-2", "-2", "6", "0", "-3", "-o", str(out_p1b)]), 0)
+        bt1 = self._fit_aniso_from_truth(out_p1b, out_p1)
+        np.testing.assert_allclose(bt1, [[4.0, 6.0, 0.0], [6.0, -2.0, -3.0], [0.0, -3.0, -2.0]], atol=0.05)
+
+        # Forward-only options.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                sm.main([f0, "--deduce", "--aniso-baxes", "0", "10", "0"])
+            with self.assertRaises(SystemExit):
+                sm.main([f0, "2.0", "--aniso-traceless"])
+            with self.assertRaises(SystemExit):
+                sm.main([f0, "2.0", "--aniso-baxes", "0", "10", "0", "--aniso-bcart", "1", "1", "1", "0", "0", "0"])
+
+    # ------------------------------------------------------------------
     # 8. Optional Extended Live-RCSB Deposition Sweep (SIGF_LIVE_RCSB=1)
     # ------------------------------------------------------------------
     @unittest.skipUnless(

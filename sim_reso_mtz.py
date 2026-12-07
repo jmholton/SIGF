@@ -1164,6 +1164,51 @@ def solve_emergent_dmin(
     return 0.5 * (a_d + b_d)
 
 
+def aniso_b_tensor(
+    cell: gemmi.UnitCell,
+    bcart: Optional[List[float]] = None,
+    baxes: Optional[List[float]] = None,
+    traceless: bool = False,
+) -> np.ndarray:
+    """Cartesian 3x3 anisotropic B tensor (A^2) in the PDB/gemmi orthogonal frame (x || a, y in the a,b plane),
+    same convention as an atomic ANISOU B = 8 pi^2 U. bcart = (B11, B22, B33, B12, B13, B23); baxes = B along
+    a*, b*, c* (90-degree cells only)."""
+    if bcart is not None:
+        b11, b22, b33, b12, b13, b23 = [float(x) for x in bcart]
+        bt = np.array([[b11, b12, b13], [b12, b22, b23], [b13, b23, b33]], dtype=np.float64)
+    elif baxes is not None:
+        if max(abs(cell.alpha - 90.0), abs(cell.beta - 90.0), abs(cell.gamma - 90.0)) > 1e-3:
+            raise ValueError("--aniso-baxes needs a cell with 90-degree angles; give --aniso-bcart instead")
+        bt = np.diag(np.array([float(x) for x in baxes], dtype=np.float64))
+    else:
+        raise ValueError("aniso_b_tensor needs bcart or baxes")
+    if traceless:
+        bt = bt - np.trace(bt) / 3.0 * np.eye(3)
+    return bt
+
+
+def symmetrize_b_tensor(bt: np.ndarray, cell: gemmi.UnitCell, spacegroup: gemmi.SpaceGroup) -> np.ndarray:
+    """Average R^T B R over the point-group rotations (Cartesian). Merged data can only carry a tensor the
+    crystal symmetry allows; any other tensor would give symmetry mates different factors."""
+    orth = np.array(cell.orth.mat.tolist(), dtype=np.float64)
+    frac = np.array(cell.frac.mat.tolist(), dtype=np.float64)
+    ops = list(spacegroup.operations().sym_ops)
+    acc = np.zeros((3, 3), dtype=np.float64)
+    for op in ops:
+        r_c = orth @ (np.array(op.rot, dtype=np.float64) / gemmi.Op.DEN) @ frac
+        acc += r_c.T @ bt @ r_c
+    return acc / len(ops)
+
+
+def aniso_amplitude_factors(cell: gemmi.UnitCell, hkls: np.ndarray, bt: np.ndarray) -> np.ndarray:
+    """Per-reflection amplitude factor exp(-1/4 s^T B s), with s = Frac^T h the Cartesian reciprocal vector
+    (|s| = 1/d). An isotropic B gives the usual exp(-B / (4 d^2)); intensities take the square."""
+    frac = np.array(cell.frac.mat.tolist(), dtype=np.float64)
+    s = hkls.astype(np.float64) @ frac
+    q = np.einsum("ij,jk,ik->i", s, bt, s)
+    return np.exp(-0.25 * q)
+
+
 def compute_symmetry_factors(
     spacegroup: gemmi.SpaceGroup, hkls: np.ndarray
 ) -> Tuple[np.ndarray, int, np.ndarray, np.ndarray]:
@@ -1687,6 +1732,26 @@ def _load_input_mtz_data(args: argparse.Namespace) -> Dict[str, Any]:
     hkls = hkls_all[valid_in]
     d = d_all[valid_in]
     s2 = 1.0 / (4.0 * d * d)
+
+    aniso_bt = None
+    bcart = getattr(args, "aniso_bcart", None)
+    baxes = getattr(args, "aniso_baxes", None)
+    if bcart is not None or baxes is not None:
+        bt = aniso_b_tensor(mtz_in.cell, bcart, baxes, getattr(args, "aniso_traceless", False))
+        bt_sym = symmetrize_b_tensor(bt, mtz_in.cell, mtz_in.spacegroup)
+        dev = float(np.max(np.abs(bt_sym - bt)))
+        if dev > 1e-3:
+            print(
+                f"WARNING: the anisotropic B tensor breaks {mtz_in.spacegroup.xhm()} symmetry; using its "
+                f"symmetrized form (max change {dev:.3f} A^2). Expand the input to P1 to keep it as given.",
+                file=sys.stderr,
+            )
+        aniso_bt = bt_sym
+        k_aniso = aniso_amplitude_factors(mtz_in.cell, hkls, aniso_bt)
+        fp0 = fp0 * k_aniso
+        fm0 = fm0 * k_aniso
+        f0_mean = f0_mean * k_aniso
+
     i0_mean = f0_mean * f0_mean
 
     phi_true = None
@@ -1715,6 +1780,7 @@ def _load_input_mtz_data(args: argparse.Namespace) -> Dict[str, Any]:
         "has_anom_in": has_anom_in,
         "phi_true": phi_true,
         "existing_freer": existing_freer,
+        "aniso_bt": aniso_bt,
     }
 
 
@@ -2339,6 +2405,11 @@ def _write_simulated_mtz(
             f"Exp: Vi={exp_cfg['v_illum_um3']:.1f}um3 bm={exp_cfg['beam_size_um']:.1f}um flx={exp_cfg['flux_phs']:.1e} t={exp_cfg['exposure_s']:.1f}s w={exp_cfg['wedge_deg']:.0f}d",
             f"Err: wl={exp_cfg['wavelength_A']:.4f}A wat={exp_cfg['water_um']:.0f}um cal={exp_cfg['calib_err']:.4f} ncal={exp_cfg['sigma_noncal']:.4f} dose={exp_cfg['dose_mgy']:.1f}MGy",
         ]
+    bt = geom.get("aniso_bt")
+    if bt is not None:
+        mtz_out.history = list(mtz_out.history) + [
+            f"aniso B11..B23 = {bt[0,0]:.3f} {bt[1,1]:.3f} {bt[2,2]:.3f} {bt[0,1]:.3f} {bt[0,2]:.3f} {bt[1,2]:.3f} A^2 on F0"
+        ]
 
     ds = mtz_out.add_dataset("sim_nanoBragg2")
     ds.crystal_name = "XTAL"
@@ -2519,6 +2590,13 @@ def _print_simulation_summary(
             f"  Fractional errors : calib_err (pixel-locked) = {100*exp_cfg['calib_err']:.2f}%, "
             f"noncal_err (non-repeating) = {nc_str}, dose = {exp_cfg['dose_mgy']:.2f} MGy @ {exp_cfg['temp_k']:.0f} K (+{exp_cfg['delta_b_rad']:.2f} A^2)"
         )
+    bt = geom.get("aniso_bt")
+    if bt is not None:
+        ev = np.linalg.eigvalsh(bt)
+        print(
+            f"  Aniso B on F0     : B11..B23 = {bt[0,0]:.2f} {bt[1,1]:.2f} {bt[2,2]:.2f} {bt[0,1]:.2f} {bt[0,2]:.2f} {bt[1,2]:.2f} A^2 "
+            f"| eigenvalues {ev[0]:.2f} {ev[1]:.2f} {ev[2]:.2f} (B0 below is estimated after this blur)"
+        )
     print(f"  Input B0          : {geom['b0_nom_used']:.2f} A^2 (nanoBragg2 gauge) | {geom['b0_form_used']:.2f} A^2 (form-factor Wilson B)")
     print(f"  Target B_Wilson   : {b_wilson:.2f} A^2 (nanoBragg2 gauge) | {b_true_cryst:.2f} A^2 (form-factor Wilson B)")
     c_rep_mid = float(np.median(sim["c_sys_vec"]))
@@ -2572,6 +2650,7 @@ def simulate_dataset(args: argparse.Namespace) -> int:
     geom = _resolve_wilson_and_cutoff_geometry(
         args, cal, mtz_in, d, s2, inp["i0_mean"], m_pg, m_max, epsilon
     )
+    geom["aniso_bt"] = inp["aniso_bt"]
 
     d_cut = geom["d_cut"]
     keep_cut = d >= d_cut if args.cutoff == "corner" else d >= (d_cut - 1e-6)
@@ -2707,6 +2786,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     eg.add_argument("--rad-b-per-mgy", type=float, default=None, help="Explicit override for wedge-averaged global Wilson B increase per MGy of dose (overrides --temp-k curve).")
     eg.add_argument("--scale-by-cell", action="store_true", help="Apply scale-invariant Darwin unit-cell volume scaling relative to 1AHO (56,231 A^3).")
 
+    ag = p.add_argument_group(
+        "Anisotropic diffraction (applied to F0 before the simulation; the isotropic B is then solved for d_min as usual)"
+    )
+    agx = ag.add_mutually_exclusive_group()
+    agx.add_argument("--aniso-bcart", type=float, nargs=6, default=None, metavar=("B11", "B22", "B33", "B12", "B13", "B23"),
+                     help="Anisotropic B tensor in A^2, Cartesian PDB frame (x || a), ANISOU convention: F0 *= exp(-s^T B s / 4). "
+                          "Symmetrized over the point group (expand the input to P1 to keep a tensor the symmetry forbids).")
+    agx.add_argument("--aniso-baxes", type=float, nargs=3, default=None, metavar=("Ba*", "Bb*", "Bc*"),
+                     help="Anisotropic B along a*, b*, c* in A^2 (90-degree cells only).")
+    ag.add_argument("--aniso-traceless", action="store_true",
+                    help="Remove the isotropic part (trace/3) of the --aniso-* tensor.")
+
     ig = p.add_argument_group(
         "Inverse forensic deduction mode (deduce experimental parameters from observed F,SIGF / I,SIGI)"
     )
@@ -2726,6 +2817,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.deduce and (args.aniso_bcart is not None or args.aniso_baxes is not None):
+        parser.error("--aniso-bcart / --aniso-baxes apply to forward simulation only, not --deduce")
+    if args.aniso_traceless and args.aniso_bcart is None and args.aniso_baxes is None:
+        parser.error("--aniso-traceless needs --aniso-bcart or --aniso-baxes")
     if args.deduce:
         from deduce_mtz_params import (
             deduce_dataset_parameters,
