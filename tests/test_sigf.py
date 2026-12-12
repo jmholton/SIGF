@@ -1051,6 +1051,31 @@ class TestSIGFMaturitySuite(unittest.TestCase):
         bt1 = self._fit_aniso_from_truth(out_p1b, out_p1)
         np.testing.assert_allclose(bt1, [[4.0, 6.0, 0.0], [6.0, -2.0, -3.0], [0.0, -3.0, -2.0]], atol=0.05)
 
+        # --B-wilson keeps its classic meaning under anisotropy: the 1D Wilson-plot slope (the simulator's own
+        # straight-line fit, low resolution excluded) of the noise-free intensities equals the request, with or
+        # without a traceless tensor; the tensor's trace/3 is not what is held.
+        cal = json.loads((REPO_ROOT / "nanobragg2_calibration.json").read_text(encoding="utf-8"))
+        b0_form_ref = float(cal["B0_form_1aho"])
+        b0_nom_ref = float(cal.get("B0_nominal_1aho", 18.2))
+        fright = str(self.fright_mtz)
+        bw_req = 35.0
+        b1d = {}
+        for k, extra in (("iso", []), ("tl", ["--aniso-baxes", "0", "60", "0", "--aniso-traceless"])):
+            p = self.tmpdir / f"an_bw_{k}.mtz"
+            self.assertEqual(
+                sm.main([fright, "2.0", "--B-wilson", str(bw_req), "--seed", "1", "--keep-true", "--quiet",
+                         "-o", str(p)] + extra), 0
+            )
+            m_k = gemmi.read_mtz_file(str(p))
+            a_k = np.array(m_k, copy=False)
+            hkl_k = np.rint(a_k[:, :3]).astype(np.int64)
+            s2_k = 0.25 * np.asarray(m_k.make_1_d2_array(), dtype=np.float64)
+            i_k = a_k[:, m_k.column_with_label("I_true").idx].astype(np.float64)
+            eps_k = sm.compute_symmetry_factors(m_k.spacegroup, hkl_k)[3]
+            b1d[k] = sm.estimate_f0_wilson_scale(s2_k, i_k, eps_k, b0_form_ref, b0_nom_ref)[2]
+        self.assertLess(abs(b1d["iso"] - bw_req), 1.0, f"1D Wilson B {b1d['iso']:.2f} vs {bw_req}")
+        self.assertLess(abs(b1d["tl"] - b1d["iso"]), 1.0, f"aniso 1D Wilson B {b1d['tl']:.2f} vs {b1d['iso']:.2f}")
+
         # Forward-only options.
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

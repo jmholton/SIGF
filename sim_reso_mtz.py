@@ -2718,7 +2718,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="High-resolution reflection cutoff in output MTZ (default: 'corner' matching FreeRed.mtz d_mtz_min).",
     )
     p.add_argument("--no-corner-drop", action="store_true", help="Keep 100%% completeness (disable beamstop & detector/corner drop-off).")
-    p.add_argument("--B-wilson", type=float, default=None, help="Override target B_Wilson (A^2, nanoBragg2 gauge).")
+    p.add_argument("--B-wilson", type=float, default=None, help="Override target B_Wilson (A^2, nanoBragg2 gauge): the 1D Wilson-plot slope over s^2 = 0.03-0.35 "
+                   "(2.9-0.85 A), also with --aniso-* (the tensor's mean B is not held).")
     p.add_argument("--B0", type=float, default=None, help="Override estimated intrinsic B0 of input_mtz (A^2, nanoBragg2 gauge).")
     p.add_argument("--delta-B", type=float, default=None, help="Override Delta_B applied to F0 directly (A^2).")
     p.add_argument("--allow-sharpen", action="store_true", help="Allow negative Delta_B if input F0 already has higher B than target.")
